@@ -1,0 +1,34 @@
+# FocusFeed on Airflow, on your own computer. From this folder:
+#   docker compose up --build -d     then open http://localhost:8080
+#   docker compose down              stops it (run history is kept in the airflow-home volume)
+# One container runs `airflow standalone`: scheduler, API server and UI, with SQLite.
+# See README.md in this folder for the one-time setup.
+name: focusfeed-airflow
+
+services:
+  airflow:
+    build:
+      context: ..
+      dockerfile: airflow/Dockerfile
+    image: focusfeed-airflow
+    command: standalone
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"   # the UI is reachable from this computer only
+    env_file: .env              # your project, sheet and API keys; never committed
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      # No login screen: fine because the port above only listens on this computer.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      # Google sign-in: the credentials file `gcloud auth application-default login
+      # --impersonate-service-account=...` writes. Short-lived tokens, no key file.
+      GOOGLE_APPLICATION_CREDENTIALS: /opt/gcloud/application_default_credentials.json
+    volumes:
+      - airflow-home:/opt/airflow
+      - ./dags:/opt/airflow/dags
+      # Windows keeps gcloud's files in %APPDATA%\gcloud; macOS and Linux in ~/.config/gcloud.
+      - ${APPDATA:-~/.config}/gcloud:/opt/gcloud:ro
+
+volumes:
+  airflow-home:

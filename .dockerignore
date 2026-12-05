@@ -1,0 +1,12 @@
+# Only pipeline/ and dbt/ go into the Airflow image (airflow/Dockerfile).
+.git
+node_modules
+Claude outputs
+**/__pycache__
+**/*.egg-info
+**/.pytest_cache
+**/.venv
+dbt/target
+dbt/logs
+dbt/.user.yml
+airflow/.env

@@ -6,6 +6,7 @@ Under the hood it's a small data pipeline, built twice. A daily job collects Sho
 
 - **Phase 1** runs the whole pipeline in Google Apps Script, so it needs nothing but a Google account (with Google Sheets or BigQuery as storage).
 - **Phase 2** moves collect, score and the feed build to **Python + dbt on GitHub Actions**, against the same tables, settings and web app.
+- **Airflow (optional):** the same three steps as an Airflow DAG on your own computer, in Docker ([airflow/](airflow/README.md)).
 
 > **Status (November 2026):** Phase 2 runs FocusFeed. It ran every day beside Phase 1 in its own dataset for four days, the two feeds were compared, and on 18 November it took over the main dataset. Apps Script still serves the web app, holds the Settings tab and loads events every night. See [Validating the migration](#validating-the-migration) for how the switch was checked.
 
@@ -198,6 +199,7 @@ pipeline/             Phase 2 jobs (Python 3.11+): python -m focusfeed {check|se
   tests/              pytest, incl. parity tests that evaluate the real .gs files with Node
 dbt/                  Phase 2 transformations: staging views, dim_videos, fct_events, feed, pipeline_daily
 docs/phase2-setup.md  one-time Phase 2 setup, comparison and switch-over
+airflow/              optional: the pipeline as an Airflow DAG (Docker, standalone), see airflow/README.md
 tests/gas.test.js     runs the real .gs files against in-memory fakes of Google services
 .github/workflows/    deploy.yml (tests + clasp deploy), pipeline.yml (tests + the daily Phase 2 run)
 ```
@@ -212,6 +214,7 @@ Schema changes are **additive only**: add columns at the end; Setup (Phase 1) an
 - **Phase 1 (done):** collect → score → feed in Apps Script, the swipe web app, learning from likes and skips, a nightly `events` load, Lite mode on Google Sheets.
 - **Phase 2 (done, November 2026):** Python + dbt on GitHub Actions for steps 1–3. Ran beside Phase 1 for four days, then took over on 18 November ([how it was checked](#validating-the-migration)).
 - **Monitoring (done):** a Data Studio dashboard on `pipeline_daily` and the feed: runs, failures and rows written per day, and the feed with Gemini's reasons.
+- **Airflow (December 2026):** the same pipeline as an Airflow DAG, run locally in Docker with service-account impersonation ([airflow/](airflow/README.md)).
 - **Phase 3 (planned):** change topics from the app instead of the sheet: saved topics, a PIN-protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan](docs/phase3-plan.md)).
 - **Next:** for broad topics, a few Gemini-written multiple-choice questions that narrow the topic down before the first collect.
 
