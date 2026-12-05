@@ -6,6 +6,7 @@ Under the hood it's a small data pipeline, built twice. A daily job collects Sho
 
 - **Phase 1** runs the whole pipeline in Google Apps Script, so it needs nothing but a Google account (with Google Sheets or BigQuery as storage).
 - **Phase 2** moves collect, score and the feed build to **Python + dbt on GitHub Actions**, against the same tables, settings and web app.
+- **Phase 3** lets you switch topics from your phone: saved topics behind a PIN, Gemini-suggested search phrases and rules, and a pipeline run started from the app ([below](#switch-topics-from-the-app-phase-3)).
 - **Airflow (optional):** the same three steps as an Airflow DAG on your own computer, in Docker ([airflow/](airflow/README.md)).
 
 > **Status (November 2026):** Phase 2 runs FocusFeed. It ran every day beside Phase 1 in its own dataset for four days, the two feeds were compared, and on 18 November it took over the main dataset. Apps Script still serves the web app, holds the Settings tab and loads events every night. See [Validating the migration](#validating-the-migration) for how the switch was checked.
@@ -116,9 +117,24 @@ Both modes use one schema ([`Schema.gs`](apps-script/Schema.gs)), so switching m
 
 The page shows the best-scored videos first, one per screen, with Gemini's score and reason. Swipe up for the next one. What you watch (3 s or more) or skip is logged to the `events` tab, and those videos are hidden for 14 days. **Not for me** removes a video for good (with Undo); **Like** saves it, and liked videos come first when you replay the feed. Both are logged as events for the learning step.
 
+## Switch topics from the app (Phase 3)
+
+The gear button at the top of the feed opens your saved topics. Pick one and the feed follows; add a new one by describing it in plain words, and Gemini fills in the search phrases and scoring rules for you to check before saving.
+
+**One-time setup** (in the sheet, after updating the code and running **FocusFeed → Setup** once, which adds the **Topics** tab):
+
+1. **FocusFeed → Set app PIN…**: 4 to 12 digits. The web app has no login, so every settings call checks it. Only a salted SHA-256 hash is stored, in Script Properties; 5 wrong tries lock the screen for 15 minutes.
+2. With `PIPELINE = github`: **FocusFeed → Connect GitHub…** with your repository (`owner/name`) and a fine-grained personal access token. Create it in GitHub → Settings → Developer settings → Fine-grained tokens, with access to **this repository only** and one permission, **Actions: Read and write**. It is checked against the Pipeline workflow before it is saved, it lives in Script Properties, and the page never sees it. Without it, a switch is saved and shows up after the next daily run.
+
+**What a switch does:** it copies the topic's row from the Topics tab into Settings (which both pipelines still read), then starts a run: `build` only (a few minutes, no YouTube quota) when the topic already has scores under the same rules, or the full `daily` run (collect, score, build) for a new topic or new rules. In GitHub mode that's a `workflow_dispatch` of [`pipeline.yml`](.github/workflows/pipeline.yml); in Apps Script mode, one-off triggers. The app shows Find videos → Score them → Build your feed as the run goes, and reloads the feed when it's done. Events are flushed before a switch, because each event is stamped with the topic showing at the time.
+
+The row of the topic you're watching always mirrors Settings, so edits made in the sheet are kept when you switch away. Videos and scores of other topics stay in storage, which is why switching back is quick.
+
+**Security notes:** every public function of an Apps Script web app can be called from the browser with `google.script.run`. The settings functions check the PIN first; Setup, Check setup and the key, PIN and GitHub prompts refuse to run outside the sheet's menu. The trigger handlers (`runCollect`, `runScore` and friends) can't tell a trigger from a browser call, so with `PIPELINE = github` they only explain that GitHub runs those steps.
+
 ## Settings
 
-Everything is configured in the **Settings** tab. Setup adds any new settings without overwriting your values.
+Everything is configured in the **Settings** tab. The six topic rows (`TOPIC`, `SEARCH_TERMS`, `SCORING_GUIDANCE`, `MAX_VIDEO_AGE_DAYS`, `LANGUAGE_FILTER`, `MIN_SCORE`) are also saved per topic in the **Topics** tab, and the app's settings screen writes them for you. Setup adds any new settings without overwriting your values.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -192,8 +208,9 @@ apps-script/          Phase 1, and the web app + Settings for both phases
   Score.gs            step 2: unscored candidates → Gemini in batches → scored_videos
   Feed.gs             step 3: latest score ≥ MIN_SCORE → feed; step 4: doGet, getFeedPage, logEvents
   Learn.gs            step 5: viewer signals, channel boost, taste profile, nightly events load
-  Index.html          the swipe page: scroll-snap cards, YouTube IFrame API player, event logging
-  Setup.gs            FocusFeed menu: Setup, Gemini key, Run … now, Open feed, Check setup, sandbox reminder
+  Index.html          the swipe page: scroll-snap cards, YouTube IFrame API player, event logging, settings panel
+  Topics.gs           Phase 3: Topics tab, app PIN, Gemini topic suggestions, switching + starting the pipeline run
+  Setup.gs            FocusFeed menu: Setup, Gemini key, app PIN, GitHub, Run … now, Open feed, Check setup, sandbox reminder
 pipeline/             Phase 2 jobs (Python 3.11+): python -m focusfeed {check|setup|seed|collect|score|build|compare|adopt}
   src/focusfeed/      config (reads the Settings tab), rules, youtube, collect, gemini, score, store, build (runs dbt), compare
   tests/              pytest, incl. parity tests that evaluate the real .gs files with Node
@@ -215,7 +232,7 @@ Schema changes are **additive only**: add columns at the end; Setup (Phase 1) an
 - **Phase 2 (done, November 2026):** Python + dbt on GitHub Actions for steps 1–3. Ran beside Phase 1 for four days, then took over on 18 November ([how it was checked](#validating-the-migration)).
 - **Monitoring (done):** a Data Studio dashboard on `pipeline_daily` and the feed: runs, failures and rows written per day, and the feed with Gemini's reasons.
 - **Airflow (December 2026):** the same pipeline as an Airflow DAG, run locally in Docker with service-account impersonation ([airflow/](airflow/README.md)).
-- **Phase 3 (planned):** change topics from the app instead of the sheet: saved topics, a PIN-protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan](docs/phase3-plan.md)).
+- **Phase 3 (done, December 2026):** change topics from the app instead of the sheet: saved topics, a PIN-protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan and design](docs/phase3-plan.md)).
 - **Next:** for broad topics, a few Gemini-written multiple-choice questions that narrow the topic down before the first collect.
 
 ## License

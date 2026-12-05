@@ -4,6 +4,8 @@
  *   FocusFeed → Setup                  Settings tab + data tabs, and BigQuery dataset/tables
  *                                      when STORAGE = bigquery. Safe to run again any time.
  *   FocusFeed → Set Gemini API key…    stores the key in Script Properties (never in the sheet)
+ *   FocusFeed → Set app PIN…           turns on the settings screen in the web app (Topics.gs)
+ *   FocusFeed → Connect GitHub…        lets the app start a pipeline run when you switch topics
  *   FocusFeed → Run collect now        pipeline step 1 on demand (it also runs daily)
  *   FocusFeed → Run score now          pipeline step 2 on demand (daily, an hour after collect)
  *   FocusFeed → Build feed now         pipeline step 3 on demand (also runs after every score run)
@@ -13,6 +15,10 @@
  *
  * With PIPELINE = github in Settings, collect, score and the feed build run in GitHub Actions
  * (Phase 2) instead: Setup removes their triggers and the three "Run … now" items only explain that.
+ *
+ * The web app can call any public function in this project, so Setup and Check setup refuse to run
+ * without the spreadsheet's menu. The trigger handlers can't tell a trigger from a web call; with
+ * PIPELINE = github they only explain, and the settings screen itself is behind the app PIN.
  */
 const REMIND_DAYS_BEFORE_EXPIRY = 15; // sandbox tables live 60 days → reminder on day 45
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -22,6 +28,8 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('FocusFeed')
     .addItem('Setup', 'setup')
     .addItem('Set Gemini API key…', 'setGeminiApiKey')
+    .addItem('Set app PIN…', 'setAppPin')
+    .addItem('Connect GitHub…', 'connectGithub')
     .addSeparator()
     .addItem('Run collect now', 'runCollect')
     .addItem('Run score now', 'runScore')
@@ -35,6 +43,7 @@ function onOpen() {
 }
 
 function setup() {
+  if (!ui_()) throw new Error('Run this from the FocusFeed menu in the spreadsheet.');
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return tell_('FocusFeed', 'Setup is already running.');
   try {
@@ -79,6 +88,7 @@ function setupInner_() {
   if (createdTabs.length) out.push('✓ Tabs created: ' + createdTabs.join(', '));
   if (migratedTabs.length) out.push('✓ Columns added: ' + migratedTabs.join('; '));
   sheetsRemoveEmptyDefaultTab_(ss);
+  if (ensureTopicsTab_(ss, cfg).created) out.push('✓ Topics tab created (switch topics in the app: FocusFeed → Set app PIN…)');
 
   if (cfg.STORAGE === 'bigquery') {
     let bq;
@@ -164,6 +174,7 @@ function checkGeminiKey_(key, model) {
 /* ---------- Check setup (read-only) ---------- */
 
 function checkSetup() {
+  if (!ui_()) throw new Error('Run this from the FocusFeed menu in the spreadsheet.');
   const ss = getSpreadsheet_();
   const out = [`Running as: ${currentUserEmail_()}`,
     '(The sheet, the BigQuery project and the Gemini key should all belong to this account.)', ''];
@@ -227,6 +238,16 @@ function checkSetup() {
   let appUrl = null;
   try { appUrl = ScriptApp.getService().getUrl(); } catch (e) { /* not deployed */ }
   out.push(appUrl ? '✓ Web app deployed (FocusFeed → Open feed)' : '✗ Web app not deployed yet (Deploy → New deployment → Web app)');
+  const props = PropertiesService.getScriptProperties();
+  out.push(props.getProperty(PIN_HASH_PROP)
+    ? '✓ App PIN set: switch topics from the settings button in the app'
+    : '· No app PIN: the settings screen in the app is off (FocusFeed → Set app PIN…)');
+  if (github) {
+    const repo = props.getProperty(GITHUB_REPO_PROP);
+    out.push(repo && props.getProperty(GITHUB_TOKEN_PROP)
+      ? `✓ GitHub connected (${repo}): switching topics starts a run right away`
+      : '· GitHub not connected: a topic switch waits for the next daily run (FocusFeed → Connect GitHub…)');
+  }
   out.push(`YouTube units used today: ${ytUnitsUsedToday_()} of ${YT_DAILY_QUOTA}`);
 
   try {

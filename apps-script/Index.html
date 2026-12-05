@@ -30,7 +30,8 @@
     padding: calc(12px + env(safe-area-inset-top)) 16px 18px; background: linear-gradient(rgba(0,0,0,.65), transparent);
     pointer-events: none; font-weight: 700; letter-spacing: .2px; }
   #top .topic { font-weight: 500; color: var(--muted); margin-left: 6px; }
-  #count { font-weight: 500; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  #top > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #count { font-weight: 500; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .end { flex-direction: column; gap: 14px; text-align: center; padding: 32px; }
   .end h2 { font-size: 22px; }
   .end p { color: var(--muted); max-width: 30ch; }
@@ -55,11 +56,69 @@
     background: rgba(32,32,32,.95); color: #fff; font-size: 14px; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; }
   #toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
   #toast button { padding: 6px 14px; font-size: 13px; }
-  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .meta { transition: none; } }
+  /* settings panel (Phase 3): saved topics, behind the app PIN */
+  [hidden] { display: none !important; }
+  #top .right { flex: none; display: flex; align-items: center; gap: 10px; margin-left: 12px; }
+  #gear { pointer-events: auto; width: 40px; height: 40px; padding: 0; border-radius: 50%; display: grid; place-items: center;
+    background: rgba(0,0,0,.35); backdrop-filter: blur(6px); }
+  #gear svg, .icon-btn svg { width: 22px; height: 22px; fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #gear:focus-visible, .icon-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  #panel { position: fixed; inset: 0; z-index: 10; background: #0e0e0e; display: flex; flex-direction: column; }
+  #panel header { display: flex; align-items: center; gap: 4px; padding: calc(8px + env(safe-area-inset-top)) 8px 8px;
+    border-bottom: 1px solid rgba(255,255,255,.1); }
+  #ptitle { flex: 1; min-width: 0; text-align: center; font-size: 17px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .icon-btn { width: 44px; height: 44px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: transparent; }
+  #pbody { flex: 1; overflow-y: auto; padding: 16px 16px calc(28px + env(safe-area-inset-bottom)); }
+  .pwrap { max-width: 520px; margin: 0 auto; display: grid; gap: 14px; }
+  .pwrap form { display: grid; gap: 14px; }
+  .sec { margin-top: 6px; font-size: 12px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .tcard { display: grid; gap: 8px; padding: 14px; border-radius: 16px; background: #1b1b1b; border: 1px solid rgba(255,255,255,.08); }
+  .tcard.now { border-color: rgba(126,226,160,.55); }
+  .tcard h3 { font-size: 16.5px; overflow-wrap: anywhere; }
+  .facts, .note { color: var(--muted); font-size: 13.5px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .small { padding: 8px 14px; font-size: 13.5px; }
+  .btn2 { background: rgba(255,255,255,.13); color: #fff; }
+  .danger { background: transparent; color: #ff9b91; border: 1px solid rgba(255,155,145,.55); }
+  .armed { background: #ffd54f; color: #000; border-color: #ffd54f; }
+  button:disabled { opacity: .55; cursor: default; }
+  label.f { display: grid; gap: 6px; font-size: 14px; font-weight: 650; }
+  label.f small { font-weight: 400; color: var(--muted); font-size: 12.5px; }
+  .pwrap input, .pwrap textarea, .pwrap select { width: 100%; font: inherit; font-size: 16px; color: #fff; background: #1b1b1b;
+    border: 1px solid rgba(255,255,255,.2); border-radius: 12px; padding: 11px 12px; font-weight: 400; }
+  .pwrap textarea { min-height: 92px; resize: vertical; }
+  .pwrap input:focus, .pwrap textarea:focus, .pwrap select:focus { outline: 2px solid #fff; outline-offset: 1px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  input.pinbox { font-size: 26px; letter-spacing: .35em; text-align: center; }
+  .err { padding: 10px 12px; border-radius: 12px; font-size: 14px; background: rgba(255,82,82,.14); border: 1px solid rgba(255,82,82,.4); color: #ffd9d4; }
+  .ok { padding: 10px 12px; border-radius: 12px; font-size: 14px; background: rgba(126,226,160,.12); border: 1px solid rgba(126,226,160,.4); }
+  .center { margin: 40px auto; }
+  .steps { list-style: none; display: grid; gap: 14px; }
+  .steps li { display: flex; gap: 12px; align-items: center; color: var(--muted); }
+  .steps li.running, .steps li.done, .steps li.failed { color: #fff; }
+  .steps li small { display: block; font-size: 12.5px; color: var(--muted); }
+  .mark { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; font-weight: 700;
+    border: 2px solid rgba(255,255,255,.25); }
+  .running .mark { border-color: #fff; border-top-color: transparent; animation: spin 1s linear infinite; }
+  .done .mark { background: var(--good); border-color: var(--good); color: #000; }
+  .failed .mark { background: #ff9b91; border-color: #ff9b91; color: #000; }
+  #panel a { color: #fff; }
+  @media (prefers-reduced-motion: reduce) { .spinner, .running .mark { animation: none; } .meta { transition: none; } }
 </style>
 </head>
 <body>
-<div id="top"><span>FocusFeed<span class="topic" id="topic"></span></span><span id="count"></span></div>
+<div id="top"><span>FocusFeed<span class="topic" id="topic"></span></span>
+  <span class="right"><span id="count"></span>
+    <button type="button" id="gear" aria-label="Topics and settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+  </span></div>
+<div id="panel" role="dialog" aria-modal="true" aria-labelledby="ptitle" hidden>
+  <header>
+    <button type="button" class="icon-btn" id="pback" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h2 id="ptitle">Topics</h2>
+    <button type="button" class="icon-btn" id="pclose" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div id="pbody"></div>
+</div>
 <div id="toast" role="status" aria-live="polite"><span></span><button type="button">Undo</button></div>
 <main id="feed">
   <section class="card end" id="status"><div class="spinner" role="status" aria-label="Loading"></div></section>
@@ -70,7 +129,7 @@
   var feed = document.getElementById('feed');
   var state = {
     session: rand(), seed: rand(), videos: [], cards: [], active: -1, shownAt: 0,
-    loading: false, more: true, includeSeen: false, events: [], player: null, wantsSound: false, ytReady: false,
+    loading: false, more: true, includeSeen: false, events: [], player: null, wantsSound: false, ytReady: false, gen: 0,
   };
 
   function rand() { return Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 6); }
@@ -90,8 +149,10 @@
   function loadMore() {
     if (state.loading || !state.more) return;
     state.loading = true;
+    var gen = state.gen;
     call('getFeedPage', { exclude: state.videos.map(function (v) { return v.id; }), seed: state.seed, includeSeen: state.includeSeen })
       .then(function (page) {
+        if (gen !== state.gen) return; // the feed was reset (e.g. a topic switch) while this page loaded
         document.getElementById('topic').textContent = page.topic ? '\u00B7 ' + page.topic : '';
         page.videos.forEach(addCard);
         state.more = page.more;
@@ -99,8 +160,8 @@
         if (!state.more) showEnd();
         updateCount();
       })
-      .catch(function (err) { showError(err && err.message ? err.message : String(err)); })
-      .then(function () { state.loading = false; });
+      .catch(function (err) { if (gen === state.gen) showError(err && err.message ? err.message : String(err)); })
+      .then(function () { state.loading = false; if (gen !== state.gen) loadMore(); });
   }
 
   function addCard(v) {
@@ -184,7 +245,7 @@
     state.cards[i].classList.add('disliked');
     track(v.id, 'dislike', onScreen(i), i);
     flush();
-    toast('Removed from your feed', function () {
+    toast('Removed from your feed', 'Undo', function () {
       v.disliked = false;
       btn.setAttribute('aria-pressed', 'false');
       state.cards[i].classList.remove('disliked');
@@ -193,13 +254,14 @@
     });
     setTimeout(function () { if (v.disliked && state.active === i) next(); }, 700);
   }
-  function toast(text, undo) {
+  function toast(text, label, action, ms) {
     var t = document.getElementById('toast');
     t.querySelector('span').textContent = text;
-    t.querySelector('button').onclick = function () { t.classList.remove('show'); undo(); };
+    t.querySelector('button').textContent = label;
+    t.querySelector('button').onclick = function () { t.classList.remove('show'); action(); };
     t.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 4000);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, ms || 4000);
   }
 
   function removeStatus() { var s = document.getElementById('status'); if (s && !s.dataset.keep) s.remove(); }
@@ -215,6 +277,18 @@
 
   function showEnd() {
     var none = state.videos.length === 0;
+    var run = ui.run;
+    if (none && run && run.started && (run.state === 'queued' || run.state === 'running')) {
+      var see = el('button', null, 'See progress');
+      see.onclick = openPanel;
+      statusCard([
+        el('h2', null, 'Getting your ' + run.topic + ' feed ready'),
+        el('p', null, run.command === 'build' ? 'Your saved scores are being turned into a feed. It shows up here when it\u2019s done.'
+          : 'YouTube searches first, then Gemini scores each video. Your feed shows up here when it\u2019s done.'),
+        see,
+      ]);
+      return;
+    }
     var btn = el('button', null, none ? 'Show everything again' : 'Watch the best again');
     btn.onclick = restart;
     statusCard([
@@ -230,12 +304,15 @@
     statusCard([el('h2', null, 'Couldn\u2019t load the feed'), el('p', null, message), btn]);
   }
 
-  function restart() {
+  function restart() { resetFeed(true); }   // "Watch the best again": seen videos come back
+  function reloadFeed() { resetFeed(false); } // after a topic switch or a new run
+
+  function resetFeed(includeSeen) {
     finishActive();
     flush();
     state.cards.forEach(function (c) { observer.unobserve(c); c.remove(); });
-    state.cards = []; state.videos = []; state.active = -1;
-    state.more = true; state.includeSeen = true; state.seed = rand();
+    state.cards = []; state.videos = []; state.active = -1; state.gen++;
+    state.more = true; state.includeSeen = includeSeen; state.seed = rand();
     statusCard([el('div', 'spinner')]).dataset.keep = '';
     feed.scrollTop = 0;
     loadMore();
@@ -321,20 +398,398 @@
     if (state.events.length >= 10) flush();
   }
   function flush() {
-    if (!state.events.length) return;
+    if (!state.events.length) return Promise.resolve();
     var batch = state.events.splice(0, state.events.length);
-    call('logEvents', batch).catch(function () { state.events = batch.concat(state.events).slice(-200); });
+    return call('logEvents', batch).catch(function () { state.events = batch.concat(state.events).slice(-200); });
   }
   setInterval(flush, 15000);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flush(); });
 
   document.addEventListener('keydown', function (e) {
+    if (!panel.hidden) { if (e.key === 'Escape') closePanel(); return; }
+    var tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); next(); }
     if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); prev(); }
     var c = state.cards[state.active];
     if (c && e.key === 'l') c.querySelectorAll('.act')[0].click();
     if (c && e.key === 'd') c.querySelectorAll('.act')[1].click();
   });
+
+  /* ---------- settings panel (Phase 3): saved topics, behind the app PIN ---------- */
+  var panel = document.getElementById('panel');
+  var pbody = document.getElementById('pbody');
+  var ptitle = document.getElementById('ptitle');
+  var pback = document.getElementById('pback');
+  var gear = document.getElementById('gear');
+  // pin stays in this page's memory only; run = the pipeline run the last switch started
+  var ui = { pin: null, page: null, run: null, back: null, viewing: '' };
+  var BLANK = { TOPIC: '', SEARCH_TERMS: [], SCORING_GUIDANCE: '', MAX_VIDEO_AGE_DAYS: 0, LANGUAGE_FILTER: '', MIN_SCORE: 7, description: '' };
+
+  gear.onclick = openPanel;
+  document.getElementById('pclose').onclick = closePanel;
+  pback.onclick = function () { if (ui.back) ui.back(); };
+
+  function openPanel() {
+    panel.hidden = false;
+    if (state.player && state.player.pauseVideo) { try { state.player.pauseVideo(); } catch (e) {} }
+    if (ui.run) showProgress();
+    else if (ui.pin) loadList();
+    else showPin();
+  }
+  function closePanel() {
+    panel.hidden = true;
+    ui.viewing = '';
+    if (state.player && state.player.playVideo) { try { state.player.playVideo(); } catch (e) {} }
+    gear.focus();
+  }
+  function view(name, title, back, nodes) {
+    ui.viewing = name;
+    ptitle.textContent = title;
+    ui.back = back || null;
+    pback.style.visibility = back ? 'visible' : 'hidden';
+    pbody.innerHTML = '';
+    var wrap = el('div', 'pwrap');
+    nodes.forEach(function (n) { if (n) wrap.appendChild(n); });
+    pbody.appendChild(wrap);
+    pbody.scrollTop = 0;
+    return wrap;
+  }
+  function msg(err) { return err && err.message ? err.message : String(err); }
+  function btn(text, cls, onclick) { var b = el('button', cls || null, text); b.type = 'button'; if (onclick) b.onclick = onclick; return b; }
+  function box(cls, text) { var b = el('div', cls, text || ''); b.setAttribute('role', cls === 'err' ? 'alert' : 'status'); b.hidden = !text; return b; }
+  function say(b, text) { b.textContent = text; b.hidden = !text; if (text) b.scrollIntoView({ block: 'nearest' }); }
+
+  /** Every settings call carries the PIN; a PIN problem sends you back to the PIN screen. */
+  function guarded(fn, arg) {
+    var req = {};
+    Object.keys(arg || {}).forEach(function (k) { req[k] = arg[k]; });
+    req.pin = ui.pin;
+    return call(fn, req).catch(function (err) {
+      var m = msg(err);
+      var e = new Error(m);
+      if (/Wrong PIN|Too many wrong PINs|settings screen is off/.test(m)) {
+        ui.pin = null;
+        e.handled = true;
+        if (!panel.hidden) showPin(m);
+      }
+      throw e;
+    });
+  }
+
+  /** A button that needs a second tap within 5 s (for things that spend quota or delete). */
+  function twoTap(b, warning, action) {
+    var label = b.textContent, timer = null;
+    b.onclick = function () {
+      if (timer) { clearTimeout(timer); timer = null; b.textContent = label; b.classList.remove('armed'); action(); return; }
+      b.textContent = warning;
+      b.classList.add('armed');
+      timer = setTimeout(function () { timer = null; b.textContent = label; b.classList.remove('armed'); }, 5000);
+    };
+    return b;
+  }
+
+  /* PIN */
+  function showPin(problem) {
+    var input = el('input', 'pinbox');
+    input.type = 'password'; input.inputMode = 'numeric'; input.autocomplete = 'off'; input.maxLength = 12;
+    input.setAttribute('aria-label', 'App PIN');
+    var err = box('err', problem);
+    var go = el('button', null, 'Unlock');
+    go.type = 'submit';
+    var form = el('form');
+    form.appendChild(el('p', 'note', 'Enter the PIN you set in the sheet (FocusFeed → Set app PIN…).'));
+    form.appendChild(input);
+    form.appendChild(err);
+    form.appendChild(go);
+    form.onsubmit = function (e) {
+      e.preventDefault();
+      var pin = input.value.trim();
+      if (!/^\d{4,12}$/.test(pin)) return say(err, 'The PIN is 4 to 12 digits.');
+      go.disabled = true; go.textContent = 'Checking…';
+      ui.pin = pin;
+      loadList().catch(function (e2) { if (!e2.handled) { ui.pin = null; showPin(msg(e2)); } });
+    };
+    view('pin', 'Topics', null, [form]);
+    setTimeout(function () { input.focus(); }, 60);
+  }
+
+  /* the list of saved topics */
+  function loadList(notice) {
+    view('loading', 'Topics', null, [el('div', 'spinner center')]);
+    return guarded('getSettingsPage').then(function (page) { ui.page = page; showList(notice); });
+  }
+
+  function summary(t) {
+    var bits = [t.SEARCH_TERMS.length ? t.SEARCH_TERMS.length + ' search phrase' + (t.SEARCH_TERMS.length === 1 ? '' : 's') : 'searches for the topic only'];
+    bits.push('score ' + t.MIN_SCORE + '+');
+    if (t.LANGUAGE_FILTER) bits.push(ui.page.languages[t.LANGUAGE_FILTER] || t.LANGUAGE_FILTER);
+    if (t.MAX_VIDEO_AGE_DAYS) bits.push('last ' + (t.MAX_VIDEO_AGE_DAYS % 365 === 0 ? (t.MAX_VIDEO_AGE_DAYS === 365 ? 'year' : t.MAX_VIDEO_AGE_DAYS / 365 + ' years') : t.MAX_VIDEO_AGE_DAYS + ' days'));
+    return bits.join(' · ');
+  }
+  function ago(iso) {
+    var t = Date.parse(iso);
+    if (!t) return '';
+    var d = Math.floor((Date.now() - t) / 86400000);
+    return d <= 0 ? 'used today' : d === 1 ? 'used yesterday' : 'used ' + d + ' days ago';
+  }
+
+  function showList(notice, problem) {
+    var page = ui.page;
+    var nodes = [box('ok', notice), box('err', problem)];
+    if (page.pipeline === 'github' && !page.github) {
+      nodes.push(el('p', 'note', 'GitHub isn’t connected, so a switch shows up after the next daily run. To switch right away, in the sheet: FocusFeed → Connect GitHub…'));
+    }
+    var now = page.topics.filter(function (t) { return t.active; })[0];
+    var saved = page.topics.filter(function (t) { return !t.active; });
+    if (now) {
+      nodes.push(el('div', 'sec', 'Showing now'));
+      nodes.push(topicCard(now));
+    }
+    nodes.push(el('div', 'sec', 'Saved topics'));
+    if (!saved.length) nodes.push(el('p', 'note', 'Nothing saved yet. Add a topic, then switch between them here.'));
+    saved.forEach(function (t) { nodes.push(topicCard(t)); });
+    nodes.push(btn('+ Add a topic', null, function () { showEdit(null); }));
+    view('list', 'Topics', null, nodes);
+  }
+
+  function topicCard(t) {
+    var c = el('div', 'tcard' + (t.active ? ' now' : ''));
+    c.appendChild(el('h3', null, t.TOPIC));
+    var when = t.active ? '' : ago(t.last_used_at);
+    c.appendChild(el('div', 'facts', summary(t) + (when ? ' · ' + when : '')));
+    var row = el('div', 'row');
+    if (t.active) {
+      row.appendChild(btn('Edit', 'small btn2', function () { showEdit(t); }));
+      row.appendChild(twoTap(btn('Get new videos now', 'small btn2'), 'Tap again: uses about half of today’s YouTube searches',
+        function () { startRun('collectNow', {}, 'New videos for ' + t.TOPIC, false); }));
+    } else {
+      row.appendChild(btn('Show this feed', 'small', function () { startRun('applyTopic', { topic: t.TOPIC }, 'Switching to ' + t.TOPIC, true); }));
+      row.appendChild(btn('Edit', 'small btn2', function () { showEdit(t); }));
+    }
+    c.appendChild(row);
+    return c;
+  }
+
+  /* add or edit a topic */
+  function field(label, hint, input) {
+    var l = el('label', 'f');
+    l.appendChild(document.createTextNode(label));
+    if (hint) l.appendChild(el('small', null, hint));
+    l.appendChild(input);
+    return l;
+  }
+  function input(type, value, attrs) {
+    var i = el(type === 'textarea' ? 'textarea' : 'input');
+    if (type !== 'textarea') i.type = type;
+    Object.keys(attrs || {}).forEach(function (k) { i.setAttribute(k, attrs[k]); });
+    i.value = value == null ? '' : value;
+    return i;
+  }
+
+  function showEdit(t) {
+    var isNew = !t;
+    t = t || BLANK;
+    var f = {
+      description: input('textarea', t.description, { rows: 3, maxlength: 400, placeholder: 'e.g. SQL window functions and CTEs, for data engineering interviews' }),
+      TOPIC: input('text', t.TOPIC, { maxlength: 80, autocomplete: 'off' }),
+      SEARCH_TERMS: input('textarea', t.SEARCH_TERMS.join('\n'), { rows: 6 }),
+      SCORING_GUIDANCE: input('textarea', t.SCORING_GUIDANCE, { rows: 4, maxlength: 2000 }),
+      MAX_VIDEO_AGE_DAYS: input('number', t.MAX_VIDEO_AGE_DAYS, { min: 0, max: 3650, step: 1, inputmode: 'numeric' }),
+      MIN_SCORE: input('number', t.MIN_SCORE, { min: 0, max: 10, step: 1, inputmode: 'numeric' }),
+      LANGUAGE_FILTER: el('select'),
+    };
+    f.LANGUAGE_FILTER.appendChild(new Option('Any language', ''));
+    Object.keys(ui.page.languages).forEach(function (code) { f.LANGUAGE_FILTER.appendChild(new Option(ui.page.languages[code], code)); });
+    f.LANGUAGE_FILTER.value = t.LANGUAGE_FILTER;
+
+    var err = box('err');
+    var ok = box('ok');
+    var nodes = [];
+    if (ui.page.aiHelp) {
+      nodes.push(field('Describe what you want to learn', 'Gemini fills in the fields below. Change anything before you save.', f.description));
+      var sug = btn('Suggest with Gemini', 'btn2', function () {
+        var d = f.description.value.trim();
+        if (d.length < 3) return say(err, 'Describe what you want to learn in a few words first.');
+        say(err, ''); say(ok, '');
+        sug.disabled = true; sug.textContent = 'Asking Gemini…';
+        guarded('suggestTopic', { description: d }).then(function (s) {
+          if (s.TOPIC) f.TOPIC.value = s.TOPIC;
+          f.SEARCH_TERMS.value = s.SEARCH_TERMS.join('\n');
+          f.SCORING_GUIDANCE.value = s.SCORING_GUIDANCE;
+          f.MAX_VIDEO_AGE_DAYS.value = s.MAX_VIDEO_AGE_DAYS;
+          f.LANGUAGE_FILTER.value = s.LANGUAGE_FILTER;
+          say(ok, 'Filled in. Check each field, then save.');
+        }).catch(function (e) { if (!e.handled) say(err, msg(e)); })
+          .then(function () { sug.disabled = false; sug.textContent = 'Suggest with Gemini'; });
+      });
+      nodes.push(sug);
+    }
+    nodes.push(ok);
+    nodes.push(field('Topic', 'Also the main YouTube search, so name it the way people search for it.', f.TOPIC));
+    nodes.push(field('Search phrases', 'One per line. Each daily run searches a few of them.', f.SEARCH_TERMS));
+    nodes.push(field('Rules for scoring', 'Plain words for Gemini: what you want, and what to leave out.', f.SCORING_GUIDANCE));
+    var two = el('div', 'two');
+    two.appendChild(field('Video age (days)', '0 = any age', f.MAX_VIDEO_AGE_DAYS));
+    two.appendChild(field('Minimum score', '0 to 10', f.MIN_SCORE));
+    nodes.push(two);
+    nodes.push(field('Language', null, f.LANGUAGE_FILTER));
+    if (t.active) nodes.push(el('p', 'note', 'This is the feed you’re watching, so saving rebuilds it. New rules mean Gemini scores the videos again; new search phrases are used from the next run.'));
+    nodes.push(err);
+
+    var row = el('div', 'row');
+    var buttons = [];
+    function read() {
+      var out = {};
+      Object.keys(f).forEach(function (k) { out[k] = f[k].value; });
+      out.SEARCH_TERMS = f.SEARCH_TERMS.value.split('\n');
+      return out;
+    }
+    function save(apply) {
+      var topic = read();
+      var switching = apply || t.active;
+      buttons.forEach(function (b) { b.disabled = true; });
+      say(err, '');
+      var send = function () { return guarded('saveTopic', { topic: topic, original: isNew ? '' : t.TOPIC, apply: !!apply }); };
+      var p = switching ? leaveFeed().then(send) : send();
+      p.then(function (res) {
+        if (res.since) return beginRun(res, (isNew ? 'Setting up ' : t.active ? 'Updating ' : 'Switching to ') + res.topic, switching);
+        return loadList('Saved “' + res.saved + '”. Tap “Show this feed” when you want it.');
+      }).catch(function (e) {
+        buttons.forEach(function (b) { b.disabled = false; });
+        if (!e.handled) say(err, msg(e));
+      });
+    }
+    if (t.active) {
+      buttons.push(btn('Save', null, function () { save(false); }));
+    } else {
+      buttons.push(btn('Save and show this feed', null, function () { save(true); }));
+      buttons.push(btn('Save for later', 'btn2', function () { save(false); }));
+    }
+    if (!isNew && !t.active) {
+      buttons.push(twoTap(btn('Delete', 'danger'), 'Tap again to delete', function () {
+        buttons.forEach(function (b) { b.disabled = true; });
+        guarded('deleteTopic', { topic: t.TOPIC })
+          .then(function (res) { return loadList('Deleted “' + res.deleted + '”. Its videos and scores stay in storage.'); })
+          .catch(function (e) { buttons.forEach(function (b) { b.disabled = false; }); if (!e.handled) say(err, msg(e)); });
+      }));
+    }
+    buttons.forEach(function (b) { row.appendChild(b); });
+    nodes.push(row);
+    view('edit', isNew ? 'Add a topic' : 'Edit topic', function () { showList(); }, nodes);
+  }
+
+  /* switching: log what was watched under the old topic first, then start the run */
+  function leaveFeed() {
+    finishActive();
+    return flush();
+  }
+
+  function startRun(fn, arg, title, switching) {
+    view('loading', title, null, [el('div', 'spinner center')]);
+    (switching ? leaveFeed() : Promise.resolve())
+      .then(function () { return guarded(fn, arg); })
+      .then(function (res) { beginRun(res, title, switching); })
+      .catch(function (e) {
+        if (e.handled) return;
+        if (ui.page) showList('', msg(e)); else loadList().then(function () { showList('', msg(e)); });
+      });
+  }
+
+  function beginRun(res, title, switching) {
+    ui.run = { title: title, topic: res.topic, since: res.since, mode: res.mode, command: res.command,
+      started: res.started, message: res.message || '', state: res.started ? 'queued' : 'waiting', step: null, url: null,
+      at: Date.now(), polls: 0, misses: 0, timer: null };
+    if (switching) reloadFeed(); // behind the panel: the new topic's feed, or "getting it ready"
+    if (ui.run.started) poll(ui.run);
+    showProgress();
+  }
+
+  var STEPS = {
+    collect: ['Find videos', 'YouTube searches for your phrases'],
+    score: ['Score them', 'Gemini rates each video from 0 to 10'],
+    build: ['Build your feed', 'The best videos, in order'],
+  };
+
+  function poll(run) {
+    if (ui.run !== run || run.state === 'done' || run.state === 'failed') return;
+    if (Date.now() - run.at > 40 * 60000) { run.state = 'slow'; return refresh(run); }
+    run.timer = setTimeout(function () {
+      guarded('getRunStatus', { since: run.since, mode: run.mode, command: run.command }).then(function (s) {
+        if (ui.run !== run) return;
+        run.misses = 0;
+        run.state = s.state === 'unknown' ? run.state : s.state;
+        run.step = s.step || run.step;
+        run.url = s.url || run.url;
+        if (run.state === 'done') finished(run);
+        else if (panel.hidden && !state.videos.length && !state.more) showEnd(); // keep the waiting card current
+        refresh(run);
+        poll(run);
+      }).catch(function (e) {
+        if (ui.run !== run || e.handled) return;
+        run.misses++;
+        if (run.misses >= 6) { run.state = 'lost'; run.problem = msg(e); refresh(run); } else poll(run);
+      });
+    }, run.polls++ ? 10000 : 5000);
+  }
+
+  function refresh(run) {
+    if (!panel.hidden && ui.viewing === 'progress' && ui.run === run) showProgress();
+  }
+
+  function finished(run) {
+    if (!panel.hidden) return;
+    if (!state.videos.length) { ui.run = null; reloadFeed(); return; }
+    toast('Your ' + run.topic + ' feed is ready', 'Show', function () { ui.run = null; reloadFeed(); }, 10000);
+  }
+
+  function showProgress() {
+    var run = ui.run;
+    var nodes = [];
+    var back = function () { clearTimeout(run.timer); ui.run = null; loadList(); };
+    if (!run.started) {
+      nodes.push(box('ok', run.message));
+      nodes.push(btn('Back to topics', null, back));
+      nodes.push(btn('Close', 'btn2', function () { ui.run = null; closePanel(); }));
+      return view('progress', run.title, null, nodes);
+    }
+    var order = run.command === 'build' ? ['build'] : ['collect', 'score', 'build'];
+    var at = run.state === 'done' ? order.length : run.step ? order.indexOf(run.step) : (run.state === 'queued' ? -1 : 0);
+    var ul = el('ul', 'steps');
+    order.forEach(function (key, i) {
+      var cls = i < at ? 'done' : i === at ? (run.state === 'failed' ? 'failed' : 'running') : '';
+      var li = el('li', cls);
+      li.appendChild(el('span', 'mark', cls === 'done' ? '✓' : cls === 'failed' ? '✕' : ''));
+      var text = el('span', null, STEPS[key][0]);
+      text.appendChild(el('small', null, STEPS[key][1]));
+      li.appendChild(text);
+      ul.appendChild(li);
+    });
+    nodes.push(ul);
+    var where = run.mode === 'github' ? 'GitHub Actions' : 'Apps Script';
+    var lines = {
+      queued: run.mode === 'github' ? 'Waiting for GitHub to start the run…' : 'Starting within a minute…',
+      running: (run.command === 'build' ? 'Usually a few minutes.' : 'A new topic usually takes 10 to 20 minutes.') + ' You can close this and keep watching: it carries on in ' + where + '.',
+      done: 'Done. Your feed is ready.',
+      failed: 'The run stopped at “' + STEPS[run.step || order[0]][0] + '”. Your settings are saved; the next daily run tries again.',
+      slow: 'This is taking longer than usual. Check the run in ' + where + '.',
+      lost: 'Couldn’t check on the run (' + (run.problem || 'no answer') + '). It may still finish.',
+    };
+    nodes.push(box(run.state === 'failed' || run.state === 'lost' ? 'err' : 'ok', lines[run.state] || ''));
+    if (run.url && run.state !== 'done') {
+      var a = el('a', 'note', 'Open the run on GitHub');
+      a.href = run.url; a.target = '_blank'; a.rel = 'noopener';
+      nodes.push(a);
+    }
+    if (run.state === 'done') {
+      nodes.push(btn('Show my new feed', null, function () { ui.run = null; closePanel(); reloadFeed(); }));
+    } else if (run.state === 'queued' || run.state === 'running') {
+      nodes.push(btn('Keep watching', 'btn2', closePanel));
+    } else {
+      nodes.push(btn('Back to topics', null, back));
+    }
+    view('progress', run.title, null, nodes);
+  }
 
   window.__focusfeed = state; // for debugging in the browser console
   loadMore();

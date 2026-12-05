@@ -145,6 +145,11 @@ function fakeBigQuery({ sandbox = true, projects = ['my-project'] } = {}) {
         assert.doesNotMatch(req.query, /\b(INSERT|UPDATE|DELETE|MERGE)\b/i, 'no DML in the sandbox');
         const prm = readParams(req.queryParameters);
         if (/^-- focusfeed: feed rows\n/.test(req.query)) return fakeFeedRows(store, p, prm);
+        if (/^-- focusfeed: topic has scores\n/.test(req.query)) {
+          assert.deepEqual(Object.keys(prm).sort(), ['prompt_version', 'topic']);
+          const n = (store.rows.scored_videos || []).filter(s => s.topic === prm.topic && s.prompt_version === prm.prompt_version && s.score !== null).length;
+          return { jobComplete: true, jobReference: { projectId: p, jobId: 'count', location: 'US' }, schema: { fields: [{ name: 'n', type: 'INTEGER' }] }, rows: [{ f: [{ v: String(n) }] }] };
+        }
         assert.match(req.query, /^-- focusfeed: score candidates\nSELECT /, 'read-only SELECT');
         assert.deepEqual(Object.keys(prm).sort(), ['language', 'max_duration', 'max_rows', 'min_published', 'prompt_version', 'topic']);
         const done = new Set((store.rows.scored_videos || []).filter(s => s.topic === prm.topic && s.prompt_version === prm.prompt_version).map(s => s.video_id));
@@ -292,7 +297,7 @@ function formatUtc(d, f) {
 
 function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } = {}) {
   const book = fakeBook();
-  const props = {}, triggers = [], mails = [], alerts = [], fetches = [], logs = [], sleeps = [], dialogs = [];
+  const props = {}, triggers = [], mails = [], alerts = [], fetches = [], logs = [], sleeps = [], dialogs = [], cache = {}, cacheTtl = {};
   const webAppUrl = { value: null };
   const ui = {
     Button: { OK: 'OK', CANCEL: 'CANCEL' }, ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL' },
@@ -304,11 +309,19 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
   const validation = () => { const b = { requireValueInList: () => b, requireNumberBetween: () => b, setAllowInvalid: () => b, setHelpText: () => b, build: () => ({}) }; return b; };
   const g = {
     console,
-    SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, getUi: () => ui, newDataValidation: validation },
+    SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, getUi: () => ui, newDataValidation: validation, flush() { } },
     PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k in props ? props[k] : null), getProperties: () => Object.assign({}, props), setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() { } }) },
     Session: { getEffectiveUser: () => ({ getEmail: () => 'me@example.com' }), getScriptTimeZone: () => 'Asia/Kolkata' },
-    Utilities: { formatDate: (d, tz, f) => formatUtc(d, f), newBlob: (text) => ({ text, getDataAsString: () => text }), sleep: ms => sleeps.push(ms), getUuid: () => require('crypto').randomUUID() },
+    Utilities: {
+      formatDate: (d, tz, f) => formatUtc(d, f), newBlob: (text) => ({ text, getDataAsString: () => text }), sleep: ms => sleeps.push(ms), getUuid: () => require('crypto').randomUUID(),
+      DigestAlgorithm: { SHA_256: 'SHA_256' }, Charset: { UTF_8: 'UTF_8' },
+      computeDigest: (alg, text, charset) => {
+        assert.equal(alg, 'SHA_256'); assert.equal(charset, 'UTF_8');
+        return Array.from(require('crypto').createHash('sha256').update(String(text), 'utf8').digest()).map(b => (b > 127 ? b - 256 : b)); // Java bytes are signed
+      },
+    },
+    CacheService: { getScriptCache: () => ({ get: k => (k in cache ? cache[k] : null), put: (k, v, ttl) => { cache[k] = String(v); cacheTtl[k] = ttl; }, remove: k => { delete cache[k]; } }) },
     Logger: { log: m => logs.push(m) },
     MailApp: { sendEmail: (to, subject, body) => mails.push({ to, subject, body }) },
     ScriptApp: {
@@ -334,7 +347,7 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
   const setting = key => { const sh = book.getSheetByName('Settings'); const row = sh.rows().find(r => r[0] === key); return row ? row[1] : undefined; };
   const setSetting = (key, v) => run(`writeSetting_(getSpreadsheet_(), ${JSON.stringify(key)}, ${JSON.stringify(v)})`);
   const reminders = () => triggers.filter(t => t.fn === 'sendExpiryReminder');
-  return { g, run, book, bq, yt, props, triggers, sleeps, dialogs, webAppUrl, reminders, mails, alerts, fetches, logs, ui, setting, setSetting, lastAlert: () => alerts[alerts.length - 1] };
+  return { g, run, book, bq, yt, props, triggers, sleeps, dialogs, webAppUrl, reminders, mails, alerts, fetches, logs, ui, cache, cacheTtl, prompts, setting, setSetting, lastAlert: () => alerts[alerts.length - 1] };
 }
 
 /* ---------- tests ---------- */
@@ -373,7 +386,7 @@ test('manifest: advanced services, scopes and an anonymous web app', () => {
 test('onOpen adds the FocusFeed menu', () => {
   const env = load();
   env.run('onOpen()');
-  assert.deepEqual(env.ui.menu, ['setup', 'setGeminiApiKey', 'runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'openFeed', 'checkSetup']);
+  assert.deepEqual(env.ui.menu, ['setup', 'setGeminiApiKey', 'setAppPin', 'connectGithub', 'runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'openFeed', 'checkSetup']);
 });
 
 test('first Setup (sheets): asks for the topic, builds Settings + data tabs, removes empty Sheet1', () => {
@@ -382,7 +395,8 @@ test('first Setup (sheets): asks for the topic, builds Settings + data tabs, rem
   assert.equal(env.setting('TOPIC'), 'TOEFL');
   assert.equal(env.setting('STORAGE'), 'sheets');
   assert.equal(env.book.getSheets()[0].name, 'Settings', 'Settings is the first tab');
-  assert.deepEqual(env.book.getSheets().map(s => s.name).sort(), ['Settings', 'events', 'feed', 'pipeline_runs', 'raw_videos', 'scored_videos']);
+  assert.deepEqual(env.book.getSheets().map(s => s.name).sort(), ['Settings', 'Topics', 'events', 'feed', 'pipeline_runs', 'raw_videos', 'scored_videos']);
+  assert.equal(env.book.getSheets()[1].name, 'Topics', 'Topics comes right after Settings');
   const tables = env.run('TABLES');
   for (const name of Object.keys(tables)) {
     assert.deepEqual(env.book.getSheetByName(name).header(), tables[name].fields.map(f => f[0]));
@@ -469,7 +483,7 @@ test('Setup (bigquery): dataset + partitioned tables, events landing tab, day-45
     if (def.partitionField) assert.equal(t.timePartitioning.field, def.partitionField);
     else assert.equal(t.timePartitioning, undefined);
   }
-  assert.deepEqual(env.book.getSheets().map(s => s.name).sort(), ['Settings', 'events'], 'only the events landing tab in the sheet');
+  assert.deepEqual(env.book.getSheets().map(s => s.name).sort(), ['Settings', 'Topics', 'events'], 'only Topics and the events landing tab in the sheet');
   assert.equal(env.reminders().length, 1);
   const daysAhead = (env.reminders()[0].at - Date.now()) / DAY;
   assert.ok(daysAhead > 44.9 && daysAhead < 45.1, `reminder ~45 days out, got ${daysAhead}`);
@@ -1689,4 +1703,308 @@ test('handover: switching back to apps_script and running Setup brings the daily
   assert.equal(env.triggers.filter(t => t.fn === 'runScore').length, 1);
   env.run('runCollect()');
   assert.match(env.lastAlert().title, /Collect finished/);
+});
+
+/* ---------- Phase 3: saved topics and the settings screen ---------- */
+
+const PIN = '2468';
+const TOKEN = 'github_pat_test';
+const SQL_TOPIC = {
+  TOPIC: 'SQL window functions',
+  SEARCH_TERMS: ['ROW_NUMBER explained', 'SQL CTE tutorial', 'LAG and LEAD SQL'],
+  SCORING_GUIDANCE: 'Short SQL lessons with real queries on screen. Reject course ads.',
+  MAX_VIDEO_AGE_DAYS: 0, LANGUAGE_FILTER: 'en', MIN_SCORE: 7,
+  description: 'SQL window functions and CTEs for data engineering interviews',
+};
+
+/** GitHub's REST API for the Pipeline workflow: dispatches, runs and their jobs. */
+function fakeGitHub(gh, url, opts) {
+  gh.calls.push({ url, method: opts.method });
+  assert.equal(opts.headers['X-GitHub-Api-Version'], '2022-11-28');
+  assert.equal(opts.headers.Accept, 'application/vnd.github+json');
+  if (gh.reject) return { code: gh.reject, body: JSON.stringify({ message: 'Bad credentials' }) };
+  assert.equal(opts.headers.Authorization, 'Bearer ' + TOKEN);
+  const p = url.replace('https://api.github.com', '');
+  let m;
+  if ((m = p.match(/^\/repos\/([\w.-]+\/[\w.-]+)\/actions\/workflows\/pipeline\.yml\/dispatches$/))) {
+    assert.equal(opts.method, 'post');
+    const body = JSON.parse(opts.payload);
+    gh.dispatches.push(body);
+    const id = 5000 + gh.runs.length;
+    gh.runs.push({ id, created_at: new Date().toISOString(), status: 'queued', conclusion: null, html_url: `https://github.com/${m[1]}/actions/runs/${id}` });
+    return { code: 204, body: '' };
+  }
+  if (/^\/repos\/[\w.-]+\/[\w.-]+\/actions\/workflows\/pipeline\.yml$/.test(p)) return { code: 200, body: '{"id":1,"name":"Pipeline"}' };
+  if (/^\/repos\/[\w.-]+\/[\w.-]+\/actions\/workflows\/pipeline\.yml\/runs\?event=workflow_dispatch/.test(p)) {
+    return { code: 200, body: JSON.stringify({ total_count: gh.runs.length, workflow_runs: gh.runs.slice().reverse() }) };
+  }
+  if ((m = p.match(/\/actions\/runs\/(\d+)\/jobs$/))) return { code: 200, body: JSON.stringify({ jobs: [{ name: 'pipeline', steps: gh.steps[m[1]] || [] }] }) };
+  return { code: 404, body: '{"message":"Not Found"}' };
+}
+
+/** TOEFL collected and scored, then (by default) handed to GitHub Actions with GitHub connected and a PIN set. */
+function topicsEnv({ pipeline = 'github', github = true, storage = 'bigquery', suggestion } = {}) {
+  const gh = { calls: [], dispatches: [], runs: [], steps: {} };
+  const suggest = { calls: [], answer: suggestion };
+  let gem;
+  const fetch = (url, opts) => {
+    if (url.startsWith('https://api.github.com/')) return fakeGitHub(gh, url, opts);
+    const body = opts && opts.payload ? JSON.parse(opts.payload) : null;
+    if (body && /^You set up a study feed/.test(body.systemInstruction.parts[0].text)) {
+      suggest.calls.push({ url, body });
+      return { code: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(suggest.answer) }] }, finishReason: 'STOP' }], modelVersion: 'gemini-test-001' }) };
+    }
+    return gem.fetch(url, opts);
+  };
+  const prompts = storage === 'bigquery' ? [] : ['TOEFL']; // kept by reference: tests push PINs and tokens later
+  const env = storage === 'bigquery' ? bigQueryEnv({ fetch, prompts }) : load({ prompts, fetch });
+  gem = fakeGemini({ env });
+  Object.assign(env, { gem, gh, suggest });
+  env.run('setup()');
+  env.props.GEMINI_API_KEY = 'AIza-test';
+  env.run('runCollect()');
+  env.run('runScore()');
+  if (pipeline === 'github') {
+    env.setSetting('PIPELINE', 'github');
+    env.run('setup()');
+  }
+  if (github) Object.assign(env.props, { GITHUB_REPO: 'me/focus-feed', GITHUB_TOKEN: TOKEN });
+  prompts.push(PIN);
+  env.run('setAppPin()');
+  env.alerts.length = 0;
+  env.call = (fn, req) => env.run(`${fn}(${JSON.stringify(Object.assign({ pin: PIN }, req || {}))})`);
+  env.topicsTab = () => env.book.getSheetByName('Topics');
+  return env;
+}
+
+test('topics: Setup adds a Topics tab that mirrors the topic showing now', () => {
+  const env = topicsEnv();
+  const tab = env.topicsTab();
+  assert.deepEqual(tab.header(), env.run('TOPICS_HEADER'));
+  assert.equal(tab.rows().length, 1);
+  assert.equal(tab.rows()[0][0], 'TOEFL');
+  env.setSetting('MIN_SCORE', 8); // edited straight in the Settings tab
+  const page = env.call('getSettingsPage');
+  assert.equal(page.active, 'TOEFL');
+  assert.equal(page.pipeline, 'github');
+  assert.equal(page.github, true);
+  assert.equal(page.aiHelp, true);
+  assert.equal(page.languages.en, 'English');
+  assert.equal(page.topics.length, 1, 'still one row: it was updated, not added');
+  assert.equal(page.topics[0].MIN_SCORE, 8);
+  assert.equal(page.topics[0].active, true);
+});
+
+test('topics: the PIN is stored as a salted hash and 5 wrong tries lock the screen for 15 minutes', () => {
+  const env = topicsEnv();
+  assert.match(env.props.APP_PIN_HASH, /^[0-9a-f]{64}$/);
+  assert.ok(env.props.APP_PIN_SALT && !JSON.stringify(env.props).includes(`"${PIN}"`), 'the PIN itself is never stored');
+  assert.equal(env.call('getSettingsPage').active, 'TOEFL');
+  assert.throws(() => env.run('getSettingsPage({})'), /Wrong PIN\. 4 tries left/);
+  ['1111', '2222', '3333'].forEach(pin => assert.throws(() => env.call('getSettingsPage', { pin }), /Wrong PIN/));
+  assert.throws(() => env.call('getSettingsPage', { pin: '4444' }), /Too many wrong PINs/);
+  assert.throws(() => env.call('getSettingsPage'), /Too many wrong PINs/, 'even the right PIN waits out the lock');
+  assert.equal(env.cacheTtl.APP_PIN_FAILS, 900);
+  delete env.cache.APP_PIN_FAILS; // 15 minutes later
+  assert.equal(env.call('getSettingsPage').active, 'TOEFL');
+  env.prompts.push('12ab');
+  env.run('setAppPin()');
+  assert.match(env.lastAlert().msg, /Use 4 to 12 digits/);
+  env.prompts.push('');
+  env.run('setAppPin()');
+  assert.throws(() => env.call('getSettingsPage'), /settings screen is off/);
+});
+
+test('topics: a topic is checked like the Settings tab, and nothing is written when it fails', () => {
+  const env = topicsEnv();
+  const before = JSON.stringify(env.book.getSheetByName('Settings').rows());
+  assert.throws(() => env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { TOPIC: ' ', MIN_SCORE: 11, LANGUAGE_FILTER: 'english' }), apply: true }),
+    e => /Topic is empty\./.test(e.message) && /Minimum score must be a whole number from 0 to 10\./.test(e.message) && /Language "english" doesn't look right\./.test(e.message));
+  assert.throws(() => env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { TOPIC: 'toefl' }) }), /You already have a topic called "TOEFL"/);
+  assert.throws(() => env.call('saveTopic', { topic: SQL_TOPIC, original: 'Nope' }), /There's no saved topic called "Nope"/);
+  assert.equal(env.topicsTab().rows().length, 1);
+  assert.equal(JSON.stringify(env.book.getSheetByName('Settings').rows()), before);
+  assert.equal(env.gh.dispatches.length, 0);
+});
+
+test('topics: switching to a new topic writes Settings and starts a full GitHub run; switching back only rebuilds', () => {
+  const env = topicsEnv();
+  const res = env.call('saveTopic', { topic: SQL_TOPIC, apply: true });
+  assert.deepEqual([res.saved, res.topic, res.mode, res.started, res.command], ['SQL window functions', 'SQL window functions', 'github', true, 'daily']);
+  assert.ok(Date.parse(res.since));
+  assert.equal(env.setting('TOPIC'), 'SQL window functions');
+  assert.equal(env.setting('SEARCH_TERMS'), 'ROW_NUMBER explained, SQL CTE tutorial, LAG and LEAD SQL');
+  assert.equal(env.setting('SCORING_GUIDANCE'), SQL_TOPIC.SCORING_GUIDANCE);
+  assert.equal(env.setting('LANGUAGE_FILTER'), 'en');
+  assert.deepEqual(env.gh.dispatches, [{ ref: 'main', inputs: { command: 'daily' } }], 'a new topic is collected and scored first');
+  const page = env.call('getSettingsPage');
+  assert.deepEqual(page.topics.map(t => [t.TOPIC, t.active]), [['SQL window functions', true], ['TOEFL', false]]);
+  assert.deepEqual(page.topics[0].SEARCH_TERMS, SQL_TOPIC.SEARCH_TERMS);
+  assert.equal(page.topics[0].description, SQL_TOPIC.description);
+  assert.ok(!JSON.stringify([res, page]).includes(TOKEN), 'the GitHub token never reaches the page');
+
+  const back = env.call('applyTopic', { topic: 'TOEFL' });
+  assert.equal(back.command, 'build', 'TOEFL already has scores under its rules: only the feed is rebuilt');
+  assert.equal(env.setting('TOPIC'), 'TOEFL');
+  assert.equal(env.setting('LANGUAGE_FILTER'), '');
+  assert.deepEqual(env.gh.dispatches.at(-1), { ref: 'main', inputs: { command: 'build' } });
+  assert.throws(() => env.call('applyTopic', { topic: 'Cooking' }), /There's no saved topic called "Cooking"/);
+
+  assert.throws(() => env.call('deleteTopic', { topic: 'TOEFL' }), /can't delete the topic showing now/);
+  assert.deepEqual(env.call('deleteTopic', { topic: 'SQL window functions' }), { deleted: 'SQL window functions' });
+  assert.deepEqual(env.topicsTab().rows().map(r => r[0]), ['TOEFL']);
+});
+
+test('topics: editing the topic showing now rebuilds it; new rules or "get new videos" run the whole pipeline', () => {
+  const env = topicsEnv();
+  const toefl = env.call('getSettingsPage').topics[0];
+  const edited = env.call('saveTopic', { topic: Object.assign({}, toefl, { MIN_SCORE: 9 }), original: 'TOEFL' });
+  assert.equal(edited.command, 'build', 'the minimum score only filters the feed');
+  assert.equal(env.setting('MIN_SCORE'), 9);
+  const rules = env.call('saveTopic', { topic: Object.assign({}, toefl, { SCORING_GUIDANCE: 'Only the new 2026 format.' }), original: 'TOEFL' });
+  assert.equal(rules.command, 'daily', 'new rules mean a new prompt version, so Gemini scores again');
+  assert.equal(env.call('collectNow').command, 'daily');
+  const later = env.call('saveTopic', { topic: SQL_TOPIC });
+  assert.deepEqual(later, { saved: 'SQL window functions', started: false }, 'save for later starts nothing');
+  assert.equal(env.setting('TOPIC'), 'TOEFL');
+  assert.equal(env.gh.dispatches.length, 3);
+});
+
+test('topics: without GitHub connected (or with a bad token) the switch is saved and waits for the daily run', () => {
+  const env = topicsEnv({ github: false });
+  const res = env.call('saveTopic', { topic: SQL_TOPIC, apply: true });
+  assert.equal(res.started, false);
+  assert.match(res.message, /switches after the next daily run.*FocusFeed → Connect GitHub/);
+  assert.equal(env.setting('TOPIC'), 'SQL window functions');
+  assert.equal(env.gh.calls.length, 0);
+  Object.assign(env.props, { GITHUB_REPO: 'me/focus-feed', GITHUB_TOKEN: TOKEN });
+  env.gh.reject = 401;
+  const bad = env.call('applyTopic', { topic: 'TOEFL' });
+  assert.equal(bad.started, false);
+  assert.match(bad.message, /did not start\. GitHub rejected the token/);
+  assert.equal(env.setting('TOPIC'), 'TOEFL', 'the switch itself is kept');
+});
+
+test('topics (apps_script pipeline): a switch runs collect, then score, as one-off jobs', () => {
+  const env = topicsEnv({ pipeline: 'apps_script' });
+  const res = env.call('saveTopic', { topic: SQL_TOPIC, apply: true });
+  assert.deepEqual([res.mode, res.started, res.command], ['apps_script', true, 'daily']);
+  assert.deepEqual(env.triggers.filter(t => /^topic/.test(t.fn)).map(t => [t.fn, t.after]), [['topicCollect', 30000]]);
+  assert.equal(env.gh.calls.length, 0);
+  const status = () => env.call('getRunStatus', { since: res.since, mode: 'apps_script', command: res.command });
+  assert.deepEqual(status(), { state: 'running', step: 'collect' }, 'the earlier collect does not count');
+  env.run('topicCollect()');
+  assert.deepEqual(env.triggers.filter(t => /^topic/.test(t.fn)).map(t => t.fn), ['topicScore']);
+  assert.deepEqual(status(), { state: 'running', step: 'score' });
+  env.run('topicScore()');
+  assert.deepEqual(status(), { state: 'done', step: 'build' });
+  assert.ok(env.bq.rows.feed.length > 0 && env.bq.rows.feed.every(v => v.topic === 'SQL window functions'));
+  assert.ok(env.run('getFeedPage({ seed: "x" })').videos.length > 0, 'the app shows the new feed');
+
+  const back = env.call('applyTopic', { topic: 'TOEFL' });
+  assert.equal(back.command, 'build');
+  assert.deepEqual(env.triggers.filter(t => /^topic/.test(t.fn)).map(t => t.fn), ['topicBuild']);
+  env.run('topicBuild()');
+  assert.deepEqual(env.call('getRunStatus', { since: back.since, mode: 'apps_script', command: 'build' }), { state: 'done', step: 'build' });
+  assert.equal(env.triggers.filter(t => /^topic/.test(t.fn)).length, 0, 'one-off jobs remove themselves');
+});
+
+test('topics: run status follows the GitHub run this switch started, step by step', () => {
+  const env = topicsEnv();
+  env.gh.runs.push({ id: 4000, created_at: new Date(Date.now() - 3600e3).toISOString(), status: 'completed', conclusion: 'success', html_url: 'old' });
+  const res = env.call('applyTopic', { topic: 'TOEFL' });
+  const status = () => env.call('getRunStatus', { since: res.since, mode: 'github' });
+  assert.equal(status().state, 'queued', 'an older run is not this one');
+  const run = env.gh.runs.at(-1);
+  const step = (name, s, c) => ({ name, status: s, conclusion: c || null });
+  run.status = 'in_progress';
+  env.gh.steps[run.id] = [step('Set up job', 'completed', 'success'), step('Collect', 'completed', 'success'), step('Score', 'in_progress'), step('Build feed (dbt)', 'queued')];
+  assert.deepEqual(status(), { state: 'running', step: 'score', url: run.html_url });
+  run.status = 'completed'; run.conclusion = 'failure';
+  env.gh.steps[run.id] = [step('Collect', 'completed', 'success'), step('Score', 'completed', 'failure'), step('Build feed (dbt)', 'completed', 'skipped')];
+  assert.deepEqual(status(), { state: 'failed', step: 'score', url: run.html_url });
+  run.conclusion = 'success';
+  env.gh.steps[run.id] = [step('Collect', 'completed', 'skipped'), step('Score', 'completed', 'skipped'), step('Build feed (dbt)', 'completed', 'success'), step('Post Run', 'completed', 'success')];
+  assert.deepEqual(status(), { state: 'done', step: 'build', url: run.html_url });
+  assert.throws(() => env.call('getRunStatus', {}), /no run to check/);
+});
+
+test('topics: Gemini suggests a topic, phrases and rules; the answer is tidied before it reaches the form', () => {
+  const env = topicsEnv({ suggestion: {
+    topic: ' "SQL window functions" #sql ', guidance: 'x'.repeat(700), max_video_age_days: 99999, language: 'English',
+    search_terms: ['ROW_NUMBER explained', 'row_number explained', 'CTE, recursive', '#LAG LEAD', 'a', 'b', 'c', 'd', 'e', 'f'],
+  } });
+  const s = env.call('suggestTopic', { description: '  SQL window functions and CTEs\nfor interviews ' });
+  assert.equal(s.TOPIC, 'SQL window functions sql');
+  assert.deepEqual(s.SEARCH_TERMS, ['ROW_NUMBER explained', 'CTE recursive', 'LAG LEAD', 'a', 'b', 'c', 'd', 'e']);
+  assert.equal(s.SCORING_GUIDANCE.length, 600);
+  assert.equal(s.MAX_VIDEO_AGE_DAYS, 3650);
+  assert.equal(s.LANGUAGE_FILTER, '');
+  const sent = env.suggest.calls[0].body;
+  assert.equal(sent.contents[0].parts[0].text, 'SQL window functions and CTEs for interviews');
+  assert.deepEqual(sent.generationConfig.responseSchema, env.run('TOPIC_SUGGEST_SCHEMA'));
+  assert.equal(env.topicsTab().rows().length, 1, 'a suggestion saves nothing');
+  assert.throws(() => env.call('suggestTopic', { description: 'ab' }), /Describe what you want to learn/);
+  assert.throws(() => env.run('suggestTopic({ description: "SQL" })'), /Wrong PIN/);
+});
+
+test('topics: Connect GitHub checks the token before saving it; Check setup reports the PIN and GitHub', () => {
+  const env = topicsEnv({ github: false });
+  env.run('checkSetup()');
+  assert.match(env.lastAlert().msg, /✓ App PIN set/);
+  assert.match(env.lastAlert().msg, /· GitHub not connected: a topic switch waits for the next daily run/);
+  env.gh.reject = 401;
+  env.prompts.push('me/focus-feed', 'github_pat_wrong');
+  env.run('connectGithub()');
+  assert.match(env.lastAlert().msg, /rejected the token/);
+  assert.equal(env.props.GITHUB_TOKEN, undefined);
+  delete env.gh.reject;
+  env.prompts.push('https://github.com/me/focus-feed.git', TOKEN);
+  env.run('connectGithub()');
+  assert.match(env.lastAlert().msg, /GitHub connected ✓ \(me\/focus-feed\)/);
+  assert.deepEqual([env.props.GITHUB_REPO, env.props.GITHUB_TOKEN], ['me/focus-feed', TOKEN]);
+  assert.equal(env.gh.calls.at(-1).url, 'https://api.github.com/repos/me/focus-feed/actions/workflows/pipeline.yml');
+  assert.ok(!env.fetches.some(f => f.url.includes(TOKEN)), 'the token travels in a header, never in a URL');
+  env.run('checkSetup()');
+  assert.match(env.lastAlert().msg, /✓ GitHub connected \(me\/focus-feed\)/);
+  env.prompts.push('');
+  env.run('connectGithub()');
+  assert.equal(env.props.GITHUB_TOKEN, undefined, 'an empty repository disconnects');
+});
+
+test('menu-only functions refuse to run without the spreadsheet (e.g. called from the web app)', () => {
+  const env = topicsEnv();
+  env.g.SpreadsheetApp.getUi = () => { throw new Error('Cannot call SpreadsheetApp.getUi() from this context.'); };
+  ['setup', 'checkSetup', 'setAppPin', 'connectGithub', 'setGeminiApiKey']
+    .forEach(fn => assert.throws(() => env.run(`${fn}()`), /Run this from the FocusFeed menu/, fn));
+});
+
+test('web app: the settings panel only calls functions that check the PIN', () => {
+  const env = topicsEnv();
+  const html = fs.readFileSync(path.join(DIR, 'Index.html'), 'utf8');
+  assert.match(html, /id="gear"/);
+  assert.match(html, /id="panel" role="dialog" aria-modal="true"/);
+  const calls = [...html.matchAll(/(?:guarded|startRun)\('(\w+)'/g)].map(m => m[1]);
+  assert.deepEqual([...new Set(calls)].sort(), ['applyTopic', 'collectNow', 'deleteTopic', 'getRunStatus', 'getSettingsPage', 'saveTopic', 'suggestTopic']);
+  calls.forEach(fn => {
+    delete env.cache.APP_PIN_FAILS;
+    assert.throws(() => env.run(`${fn}({ pin: '0000', topic: 'TOEFL', since: new Date().toISOString(), description: 'SQL joins' })`), /Wrong PIN/, fn);
+  });
+  assert.equal(env.gh.dispatches.length, 0);
+  assert.equal(env.topicsTab().rows().length, 1);
+});
+
+test('topics (sheets storage): Settings-tab edits are kept when you switch away; renaming the showing topic renames it', () => {
+  const env = topicsEnv({ storage: 'sheets', pipeline: 'apps_script' });
+  assert.equal(env.call('saveTopic', { topic: SQL_TOPIC, apply: true }).command, 'daily');
+  env.setSetting('MIN_SCORE', 5); // edited in the sheet while SQL is showing
+  assert.equal(env.call('applyTopic', { topic: 'TOEFL' }).command, 'build', 'scores found in the scored_videos tab');
+  assert.equal(env.setting('MIN_SCORE'), 7, 'TOEFL keeps its own minimum score');
+  env.call('applyTopic', { topic: 'SQL window functions' });
+  assert.equal(env.setting('MIN_SCORE'), 5, 'the edit made in the Settings tab was saved with SQL');
+  const sql = env.call('getSettingsPage').topics.find(t => t.active);
+  const renamed = env.call('saveTopic', { topic: Object.assign({}, sql, { TOPIC: 'SQL window functions and CTEs' }), original: sql.TOPIC });
+  assert.equal(renamed.topic, 'SQL window functions and CTEs');
+  assert.equal(env.setting('TOPIC'), 'SQL window functions and CTEs');
+  assert.deepEqual(env.topicsTab().rows().map(r => r[0]).sort(), ['SQL window functions and CTEs', 'TOEFL']);
 });
