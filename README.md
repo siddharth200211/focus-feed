@@ -23,7 +23,7 @@ flowchart LR
   R --> B([dbt build])
   SC --> B
   B --> F[(feed)]
-  B --> M[(dim_videos<br/>fct_events<br/>pipeline_daily)]
+  B --> M[(dim_videos · fct_events<br/>viewing_daily · engagement_by_score<br/>pipeline_daily · snap_video_stats)]
   F --> W[Swipe web app]
   W --> ET[events tab]
   ET -->|nightly load| EV[(events)]
@@ -36,7 +36,9 @@ Rounded boxes run every day at 14:45 IST in GitHub Actions (Python, then dbt); G
 What makes it more than a script:
 
 - **One contract, two implementations.** Both phases share the schema, the Settings tab and the scoring-prompt version, so a video scored by either counts as scored for both. Parity tests run the real Apps Script files next to the Python and dbt code and require identical search plans, prompts, rows and feeds.
-- **dbt models with tests.** Staging views, an incremental `dim_videos` (merge with a lookback window for late rows), an incremental `fct_events`, the `feed`, and a `pipeline_daily` health table. Data tests and source-freshness checks run on every daily build. CI runs the whole project on DuckDB with dbt unit tests, plus checks that the dbt feed equals the Apps Script feed and that incremental runs equal a full rebuild.
+- **dbt models with tests.** Staging views, an incremental `dim_videos` (merge with a lookback window for late rows), an incremental `fct_events`, the `feed`, a `pipeline_daily` health table, and two viewing marts: `viewing_daily` (sessions, watch rate, watch minutes) and `engagement_by_score` (does a higher Gemini score mean a video you actually watch?). Data tests and source-freshness checks run on every daily build. CI runs the whole project on DuckDB with dbt unit tests, plus checks that the dbt feed equals the Apps Script feed and that incremental runs equal a full rebuild.
+- **History as a slowly changing dimension.** A dbt snapshot, `snap_video_stats`, keeps one row per *change* in a video's views, likes, title or embeddability, with the period it was true (`dbt_valid_from` / `dbt_valid_to`, SCD type 2). `raw_videos` repeats every video at every collection; the snapshot answers "how many views did it have on 1 December?" from a fraction of the rows.
+- **Alerts for silence, not just failures.** A daily check reads `pipeline_runs` and emails you when a step failed *or didn't run at all* in the last 26 hours, which catches what failure emails can't: a turned-off trigger, or GitHub disabling a repository's schedules after 60 days without activity.
 - **Idempotent loads.** Raw data arrives through BigQuery batch load jobs whose job IDs come from run IDs, so a retried run can't load twice. Schema changes are additive only.
 - **Resilient scoring.** Gemini calls fall back across models, step down the "thinking" settings a model rejects, honour `retryDelay` on rate limits, and wait out overloads instead of failing.
 - **Keyless and least-privilege.** GitHub Actions signs in to Google Cloud through Workload Identity Federation; the service account can only run BigQuery jobs and edit BigQuery data. No key files anywhere; API keys live in GitHub secrets.
@@ -211,14 +213,17 @@ apps-script/          Phase 1, and the web app + Settings for both phases
   Index.html          the swipe page: scroll-snap cards, YouTube IFrame API player, event logging, settings panel
   Topics.gs           Phase 3: Topics tab, app PIN, Gemini topic suggestions, switching + starting the pipeline run
   Setup.gs            FocusFeed menu: Setup, Gemini key, app PIN, GitHub, Run … now, Open feed, Check setup, sandbox reminder
+  Alerts.gs           daily pipeline check: emails you when a step failed or didn't run
 pipeline/             Phase 2 jobs (Python 3.11+): python -m focusfeed {check|setup|seed|collect|score|build|compare|adopt}
   src/focusfeed/      config (reads the Settings tab), rules, youtube, collect, gemini, score, store, build (runs dbt), compare
   tests/              pytest, incl. parity tests that evaluate the real .gs files with Node
-dbt/                  Phase 2 transformations: staging views, dim_videos, fct_events, feed, pipeline_daily
+dbt/                  Phase 2 transformations: staging views, dim_videos, fct_events, feed, pipeline_daily,
+                      viewing_daily, engagement_by_score; snapshots/ keeps video stats history (SCD2)
 docs/phase2-setup.md  one-time Phase 2 setup, comparison and switch-over
 airflow/              optional: the pipeline as an Airflow DAG (Docker, standalone), see airflow/README.md
+  tests/test_dag.py   DAG integrity check, run in CI by .github/workflows/dag-check.yml
 tests/gas.test.js     runs the real .gs files against in-memory fakes of Google services
-.github/workflows/    deploy.yml (tests + clasp deploy), pipeline.yml (tests + the daily Phase 2 run)
+.github/workflows/    deploy.yml (tests + clasp deploy), pipeline.yml (tests + the daily Phase 2 run), dag-check.yml
 ```
 
 - Apps Script tests: `npm test` (Node 20 or later, no install needed).
@@ -233,6 +238,7 @@ Schema changes are **additive only**: add columns at the end; Setup (Phase 1) an
 - **Monitoring (done):** a Data Studio dashboard on `pipeline_daily` and the feed: runs, failures and rows written per day, and the feed with Gemini's reasons.
 - **Airflow (December 2026):** the same pipeline as an Airflow DAG, run locally in Docker with service-account impersonation ([airflow/](airflow/README.md)).
 - **Phase 3 (done, December 2026):** change topics from the app instead of the sheet: saved topics, a PIN-protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan and design](docs/phase3-plan.md)).
+- **Finishing touches (done, December 2026):** video stats history as a dbt snapshot (SCD2), a daily email when the pipeline failed or didn't run, viewing marts and a "Viewing" dashboard page, and a DAG integrity check in CI.
 - **Next:** for broad topics, a few Gemini-written multiple-choice questions that narrow the topic down before the first collect.
 
 ## License

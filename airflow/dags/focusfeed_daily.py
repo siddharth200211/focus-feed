@@ -8,7 +8,8 @@ doesn't change: Airflow decides when each step runs, retries it, and keeps its l
 - **collect**: YouTube searches → `raw_videos`. One retry at most, because each run spends
   YouTube quota (the job itself stops before the daily quota runs out).
 - **score**: Gemini scores the new videos → `scored_videos`.
-- **build**: dbt builds `feed`, `dim_videos`, `fct_events` and `pipeline_daily`, and runs its tests.
+- **build**: dbt builds `feed` and the other models, updates the `snap_video_stats` snapshot,
+  and runs its tests.
 
 Like the GitHub workflow, *score* and *build* run even when the step before failed
 (`trigger_rule="all_done"`): leftovers still get scored, and the feed is rebuilt from what there is.

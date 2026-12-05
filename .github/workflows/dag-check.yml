@@ -1,0 +1,41 @@
+# DAG integrity check: imports airflow/dags with the same Airflow version as the Docker image and
+# checks the DAG's tasks, dependencies, retries and trigger rules (airflow/tests/test_dag.py).
+# A DAG that fails to import doesn't crash Airflow, it silently disappears from the UI; this
+# catches that on every push instead of the next time Docker starts.
+name: Airflow DAG check
+
+on:
+  push:
+    branches: [main]
+    paths: ['airflow/**', '.github/workflows/dag-check.yml']
+  pull_request:
+    paths: ['airflow/**', '.github/workflows/dag-check.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AIRFLOW_VERSION: 3.3.2
+      PYTHON_VERSION: '3.12'           # matches apache/airflow:3.3.2-python3.12 in airflow/Dockerfile
+      AIRFLOW_HOME: ${{ github.workspace }}/.airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'False'
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Airflow (pinned with its constraints file, like the image)
+        run: |
+          pip install "apache-airflow==${AIRFLOW_VERSION}" \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
+          pip install pytest
+
+      - name: Check the DAG
+        run: python -m pytest airflow/tests -q

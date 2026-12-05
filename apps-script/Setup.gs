@@ -13,6 +13,9 @@
  *   FocusFeed → Open feed              link to the web app (step 4)
  *   FocusFeed → Check setup            read-only health check: account, settings, APIs, tables
  *
+ * Setup also schedules a daily pipeline check (Alerts.gs) that emails you when a step failed or
+ * didn't run, in both phases.
+ *
  * With PIPELINE = github in Settings, collect, score and the feed build run in GitHub Actions
  * (Phase 2) instead: Setup removes their triggers and the three "Run … now" items only explain that.
  *
@@ -121,6 +124,8 @@ function setupInner_() {
   }
   if (cfg.STORAGE === 'bigquery') out.push(ensureDailyTrigger_('runLoadEvents', EVENTS_LOAD_HOUR, 'Nightly events load'));
   else deleteTriggersFor_('runLoadEvents');
+  out.push(ensureDailyTrigger_('checkPipelineHealth', (cfg.COLLECT_HOUR + ALERT_DELAY_HOURS) % 24,
+    'Pipeline check (emails you if a step failed or didn\'t run)'));
 
   if (!props.getProperty(GEMINI_KEY_PROP)) out.push('', 'Next: FocusFeed → Set Gemini API key…');
   tell_('FocusFeed setup done', out);
@@ -229,6 +234,12 @@ function checkSetup() {
     out.push(nightly ? `✓ Nightly events load scheduled (around ${EVENTS_LOAD_HOUR}:00)` : '✗ Nightly events load not scheduled — run Setup');
     const lastLoad = lastRun_('load_events');
     if (lastLoad) out.push(`${lastLoad.status === 'ok' ? '✓' : '✗'} Last events load: ${String(lastLoad.at).slice(0, 16).replace('T', ' ')} UTC, ${lastLoad.status}, ${lastLoad.rows} events`);
+  }
+  if (cfg) {
+    const alerting = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'checkPipelineHealth');
+    out.push(alerting
+      ? `✓ Daily pipeline check scheduled (around ${(cfg.COLLECT_HOUR + ALERT_DELAY_HOURS) % 24}:00): emails you if a step failed or didn't run`
+      : '✗ Daily pipeline check not scheduled — run Setup');
   }
   const lastFeed = lastRun_('build_feed');
   if (lastFeed) {

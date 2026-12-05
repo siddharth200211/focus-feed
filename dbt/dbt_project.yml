@@ -9,6 +9,7 @@ require-dbt-version: [">=1.10.0", "<2.0.0"]
 
 model-paths: ["models"]
 macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
 clean-targets: ["target", "logs"]
 
 flags:
@@ -37,6 +38,11 @@ models:
       +schema: staging
     marts:
       +materialized: table
+
+snapshots:
+  focusfeed:
+    +persist_docs: {relation: true, columns: true}
+    +labels: {app: focusfeed}
 
 data_tests:
   focusfeed:

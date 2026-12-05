@@ -67,7 +67,7 @@ def build(cfg: dict, store, runner=None, now: datetime | None = None, target: st
         for r in results(res):
             kind = str(getattr(r.node.resource_type, "value", r.node.resource_type))
             st = status(r)
-            if kind == "model":
+            if kind in ("model", "snapshot"):  # snapshots are tables too (snap_video_stats)
                 out["models"] += 1
                 billed = getattr(r, "adapter_response", None) or {}
                 out["mb_billed"] += (billed.get("bytes_billed") or 0) / 1e6

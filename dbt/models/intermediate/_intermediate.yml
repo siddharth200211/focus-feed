@@ -8,3 +8,14 @@ models:
     columns:
       - name: video_id
         data_tests: [unique, not_null]
+
+  - name: int_video_stats
+    description: >
+      The newest YouTube stats for each recently collected video, across topics. Input of the
+      snap_video_stats snapshot.
+    columns:
+      - name: video_id
+        data_tests: [unique, not_null]
+      - name: observed_at
+        description: The collection these values come from.
+        data_tests: [not_null]

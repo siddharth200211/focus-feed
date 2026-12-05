@@ -96,7 +96,7 @@ def test_build_end_to_end_with_real_dbt_on_duckdb(tmp_path, monkeypatch):
     make_db(tmp_path / "e2e.duckdb", raw, scored)
 
     out = build.build(cfg, CountStore(), dbtRunner(), now=NOW, target="ci")
-    assert out["failed"] == [] and out["models"] == 9 and out["tests"] > 10
+    assert out["failed"] == [] and out["models"] == 13 and out["tests"] > 10  # 12 models + the snapshot
     assert "raw_videos: error" in out["stale"], "the fixture's newest collection is weeks old"
     assert out["run"]["status"] == "error"
 

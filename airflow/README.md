@@ -133,6 +133,16 @@ airflow config get-value core executor  # LocalExecutor in standalone mode
 | History | workflow runs and their logs | runs, task durations, logs, Gantt and Graph views |
 | Grows into | not much more | many DAGs, sensors, backfills, pools |
 
+## Tested in CI
+
+`tests/test_dag.py` loads `dags/` with Airflow's own `DagBag`, on the same Airflow and Python
+versions as the image, and checks there are no import errors, the four tasks and their
+dependencies, the retries, timeouts and trigger rules, that each task runs the right
+`python -m focusfeed` command, that there's no schedule unless `FOCUSFEED_SCHEDULE` is set, and
+that the file parses in under 2 seconds. `.github/workflows/dag-check.yml` runs it on every push
+that touches `airflow/`. To run it yourself, install Airflow in a virtualenv as in "What's inside
+the container", add `pytest`, then run `python -m pytest airflow/tests` from the repository root.
+
 ## When something goes wrong
 
 | Message | Fix |

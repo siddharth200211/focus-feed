@@ -61,7 +61,61 @@ models:
           arguments:
             columns: [run_date, phase, step]
 
+  - name: viewing_daily
+    description: >
+      Feed usage per day (UTC) and topic: sessions, videos shown, watched (3 s or more), skipped,
+      net likes and dislikes, watch minutes and watch rate. Rebuilt in full from fct_events.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [view_date, topic]
+    columns:
+      - name: watch_rate
+        description: Share of the videos shown that were watched for 3 s or more.
+        data_tests:
+          - in_range:
+              arguments: {min_value: 0, max_value: 1}
+
+  - name: engagement_by_score
+    description: >
+      Watch rate, likes and dislikes per Gemini score and topic: does a higher score mean a video
+      you actually watch?
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [topic, score]
+    columns:
+      - name: score
+        data_tests:
+          - not_null
+          - in_range:
+              arguments: {min_value: 0, max_value: 10}
+      - name: watch_rate
+        data_tests:
+          - in_range:
+              arguments: {min_value: 0, max_value: 1}
+
 unit_tests:
+  - name: viewing_daily_counts_each_shown_video_once
+    description: >
+      watch, skip and error are one shown video each; likes and dislikes are net of their undo;
+      days are UTC dates.
+    model: viewing_daily
+    given:
+      - input: ref('fct_events')
+        rows:
+          - {event_at: "2026-12-01 10:00:00", topic: SQL, session_id: s1, video_id: a, event_type: watch, watch_ms: 30000}
+          - {event_at: "2026-12-01 10:01:00", topic: SQL, session_id: s1, video_id: b, event_type: skip, watch_ms: 800}
+          - {event_at: "2026-12-01 10:02:00", topic: SQL, session_id: s1, video_id: c, event_type: watch, watch_ms: 90000}
+          - {event_at: "2026-12-01 10:02:30", topic: SQL, session_id: s1, video_id: c, event_type: like, watch_ms: 2000}
+          - {event_at: "2026-12-01 10:03:00", topic: SQL, session_id: s2, video_id: d, event_type: error, watch_ms: 0}
+          - {event_at: "2026-12-01 10:03:30", topic: SQL, session_id: s2, video_id: b, event_type: dislike, watch_ms: 0}
+          - {event_at: "2026-12-01 10:03:40", topic: SQL, session_id: s2, video_id: b, event_type: undislike, watch_ms: 0}
+          - {event_at: "2026-12-02 23:59:00", topic: TOEFL, session_id: s3, video_id: e, event_type: skip, watch_ms: 1000}
+    expect:
+      rows:
+        - {view_date: "2026-12-01", topic: SQL, sessions: 2, videos_shown: 4, watched: 2, skipped: 1, likes: 1, dislikes: 0, watch_minutes: 2.0, watch_rate: 0.5, avg_watch_sec: 60.0}
+        - {view_date: "2026-12-02", topic: TOEFL, sessions: 1, videos_shown: 1, watched: 0, skipped: 1, likes: 0, dislikes: 0, watch_minutes: 0.0, watch_rate: 0.0, avg_watch_sec: null}
   - name: feed_applies_the_settings_rules
     description: Only videos that pass every rule in Settings reach the feed.
     model: feed

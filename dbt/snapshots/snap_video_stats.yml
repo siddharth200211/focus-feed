@@ -1,0 +1,32 @@
+version: 2
+
+# Slowly changing dimension (type 2) of video stats. raw_videos keeps every observation, one row
+# per video per collection run, mostly repeats; the snapshot keeps one row per *change*, with the
+# period it was true: dbt_valid_from (when the change was first collected) to dbt_valid_to
+# (null = still current). Answers "how many views did this video have on 1 December?" and
+# "which feed videos are growing fastest?" without keeping every raw row forever.
+snapshots:
+  - name: snap_video_stats
+    description: One row per video per change in its title, duration, embeddability, views or likes.
+    relation: ref('int_video_stats')
+    config:
+      unique_key: video_id
+      strategy: check
+      check_cols: [title, duration_sec, embeddable, view_count, like_count]
+      updated_at: observed_at   # valid_from = when YouTube reported the change, not when dbt ran
+      hard_deletes: ignore      # a video that isn't collected any more keeps its last version
+    columns:
+      - name: video_id
+        description: YouTube video ID.
+        data_tests:
+          - not_null
+          - unique:
+              config:
+                where: "dbt_valid_to is null"   # exactly one current version per video
+      - name: dbt_scd_id
+        data_tests: [unique, not_null]
+      - name: dbt_valid_from
+        description: When this version was first collected.
+        data_tests: [not_null]
+      - name: dbt_valid_to
+        description: When the next version replaced it; null while it is current.

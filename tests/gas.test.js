@@ -145,6 +145,13 @@ function fakeBigQuery({ sandbox = true, projects = ['my-project'] } = {}) {
         assert.doesNotMatch(req.query, /\b(INSERT|UPDATE|DELETE|MERGE)\b/i, 'no DML in the sandbox');
         const prm = readParams(req.queryParameters);
         if (/^-- focusfeed: feed rows\n/.test(req.query)) return fakeFeedRows(store, p, prm);
+        if (/^-- focusfeed: recent runs\n/.test(req.query)) {
+          assert.deepEqual(Object.keys(prm), ['since']);
+          const f = [['run_id', 'STRING'], ['step', 'STRING'], ['status', 'STRING'], ['started_at', 'TIMESTAMP'], ['message', 'STRING']];
+          const rows = (store.rows.pipeline_runs || []).filter(r => Date.parse(r.started_at) >= Date.parse(prm.since));
+          return { jobComplete: true, jobReference: { projectId: p, jobId: 'runs', location: 'US' }, schema: { fields: f.map(([name, type]) => ({ name, type })) },
+            rows: rows.length ? rows.map(r => ({ f: f.map(([n, ty]) => ({ v: r[n] === null || r[n] === undefined ? null : ty === 'TIMESTAMP' ? String(Date.parse(r[n]) / 1000) : String(r[n]) })) })) : undefined };
+        }
         if (/^-- focusfeed: topic has scores\n/.test(req.query)) {
           assert.deepEqual(Object.keys(prm).sort(), ['prompt_version', 'topic']);
           const n = (store.rows.scored_videos || []).filter(s => s.topic === prm.topic && s.prompt_version === prm.prompt_version && s.score !== null).length;
@@ -2007,4 +2014,52 @@ test('topics (sheets storage): Settings-tab edits are kept when you switch away;
   assert.equal(renamed.topic, 'SQL window functions and CTEs');
   assert.equal(env.setting('TOPIC'), 'SQL window functions and CTEs');
   assert.deepEqual(env.topicsTab().rows().map(r => r[0]).sort(), ['SQL window functions and CTEs', 'TOEFL']);
+});
+
+
+/* ---------- Alerts: a daily email when the pipeline didn't run cleanly ---------- */
+
+test('alerts: a clean day sends nothing; a failed step sends one email a day, with where to look', () => {
+  const env = scoreEnv();
+  env.run('runScore()');      // also builds the feed
+  env.run('runLoadEvents()');
+  assert.deepEqual(env.run('checkPipelineHealth()').problems, []);
+  assert.equal(env.mails.length, 0);
+  assert.deepEqual(env.triggers.filter(t => t.fn === 'checkPipelineHealth').map(t => t.atHour), [18], 'four hours after COLLECT_HOUR');
+
+  env.bq.rows.pipeline_runs.push({ run_id: 'py-20261205-x', step: 'score', started_at: new Date(Date.now() + 1000).toISOString(),
+    status: 'error', message: 'Gemini: out of daily quota on every model' });
+  env.run('checkPipelineHealth()');
+  assert.equal(env.mails.length, 1);
+  const mail = env.mails[0];
+  assert.equal(mail.to, 'me@example.com');
+  assert.equal(mail.subject, 'FocusFeed: the pipeline needs a look (1 problem)');
+  assert.match(mail.body, /✗ Score error at .* UTC: Gemini: out of daily quota on every model/);
+  assert.match(mail.body, /Where to look: the Apps Script editor → Executions/);
+  env.run('checkPipelineHealth()');
+  assert.equal(env.mails.length, 1, 'the same problems are emailed once a day');
+
+  env.setSetting('PIPELINE', 'github');
+  env.props.GITHUB_REPO = 'me/focus-feed';
+  delete env.props.ALERT_LAST_SENT;
+  env.run('checkPipelineHealth()');
+  assert.match(env.mails[1].body, /GitHub → Actions → Pipeline: https:\/\/github\.com\/me\/focus-feed\/actions\/workflows\/pipeline\.yml/);
+});
+
+test('alerts: a step that never ran is a problem too (e.g. GitHub turned the schedule off)', () => {
+  const env = scoreEnv();
+  env.run('runScore()');
+  env.run('runLoadEvents()');
+  const later = env.run('pipelineHealth_(readSettings_(getSpreadsheet_()), new Date(Date.now() + 30 * 3600e3))');
+  assert.deepEqual(later.problems, ['Collect', 'Score', 'Build feed', 'Events load'].map(s => `${s}: no run in the last 26 hours`));
+  env.run('checkSetup()');
+  assert.match(env.lastAlert().msg, /✓ Daily pipeline check scheduled \(around 18:00\)/);
+});
+
+test('alerts (sheets storage): reads the pipeline_runs tab, and expects no events load', () => {
+  const env = scoreEnv({ storage: 'sheets' });
+  env.run('runScore()');
+  assert.deepEqual(env.run('checkPipelineHealth()').problems, []);
+  const later = env.run('pipelineHealth_(readSettings_(getSpreadsheet_()), new Date(Date.now() + 30 * 3600e3))');
+  assert.equal(later.problems.length, 3);
 });

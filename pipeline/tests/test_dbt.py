@@ -198,8 +198,12 @@ def test_unit_and_data_tests_pass(tmp_path):
     out = dbt(db, "build", "--exclude-resource-type", "unit_test", vars_=build.dbt_vars(cfg, NOW))
     assert "ERROR=0" in out and "WARN=0" in out
     out = dbt(db, "test", "--select", "test_type:unit")
-    assert "PASS=2" in out
+    assert "PASS=3" in out
     assert [r["event_id"] for r in query(db, "select event_id from main.fct_events where event_id = 'e0'")] == ["e0"]
+    viewing = query(db, "select view_date, topic, videos_shown, watched, watch_rate from main.viewing_daily")
+    assert viewing == [{"view_date": NOW.date(), "topic": "TOEFL", "videos_shown": 5, "watched": 5, "watch_rate": 1.0}]
+    by_score = query(db, "select topic, videos, videos_shown, watched from main.engagement_by_score")
+    assert by_score == [{"topic": "TOEFL", "videos": 1, "videos_shown": 5, "watched": 5}], "the duplicate load counts once"
     daily = query(db, "select phase, step, runs, failed_runs from main.pipeline_daily order by phase")
     assert daily == [{"phase": "apps_script", "step": "score", "runs": 1, "failed_runs": 1},
                      {"phase": "python", "step": "collect", "runs": 1, "failed_runs": 0}]
@@ -227,3 +231,40 @@ def test_awkward_topic_names_are_escaped(tmp_path):
     dbt(db, "run", vars_=build.dbt_vars(cfg, NOW))
     topics = {r["topic"] for r in query(db, "select topic from main.feed")}
     assert topics == {cfg["TOPIC"]}
+
+
+def test_snapshot_keeps_one_row_per_change(tmp_path):
+    """snap_video_stats (SCD2): a new version only when a tracked value changes."""
+    vars_ = build.dbt_vars(settings(), NOW)
+    day = lambda n: NOW + timedelta(days=n)  # noqa: E731
+
+    def video(vid, n, views, title="t", topic="TOEFL"):
+        return {"run_id": f"py-{n}", "collected_at": day(n), "topic": topic, "search_term": "s", "video_id": vid,
+                "title": title, "description": "d", "channel_id": "UC1", "channel_title": "c", "published_at": day(-30),
+                "duration_sec": 45, "embeddable": True, "view_count": views, "like_count": 1, "thumbnail_url": None,
+                "language": "en"}
+
+    db = tmp_path / "snap.duckdb"
+    make_db(db, [video("a", 0, 100), video("b", 0, 50), video("b", 0, 50, topic="IELTS")], [])
+    snap = ["build", "--select", "+snap_video_stats", "--exclude-resource-type", "unit_test"]
+    dbt(db, *snap, vars_=vars_)
+    con = duckdb.connect(str(db))
+    add_rows(con, "raw_videos", [video("a", 1, 150), video("b", 1, 50)])  # a gained views, b didn't change
+    con.close()
+    dbt(db, *snap, vars_=vars_)
+    dbt(db, *snap, vars_=vars_)  # a rerun with nothing new adds nothing
+    con = duckdb.connect(str(db))
+    add_rows(con, "raw_videos", [video("b", 5, 50, title="new title")])  # a isn't collected any more
+    con.close()
+    out = dbt(db, *snap, vars_=vars_)
+    assert "ERROR=0" in out
+
+    rows = query(db, "select video_id, view_count, title, dbt_valid_from, dbt_valid_to from main.snap_video_stats "
+                     "order by video_id, dbt_valid_from")
+    got = [(r["video_id"], r["view_count"], r["title"], r["dbt_valid_from"], r["dbt_valid_to"]) for r in rows]
+    assert got == [
+        ("a", 100, "t", day(0), day(1)),
+        ("a", 150, "t", day(1), None),       # still current: not collected lately, so not closed
+        ("b", 50, "t", day(0), day(5)),      # one row across both topics and the unchanged day 1
+        ("b", 50, "new title", day(5), None),
+    ]

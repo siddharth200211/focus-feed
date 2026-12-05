@@ -769,7 +769,7 @@
     var where = run.mode === 'github' ? 'GitHub Actions' : 'Apps Script';
     var lines = {
       queued: run.mode === 'github' ? 'Waiting for GitHub to start the run…' : 'Starting within a minute…',
-      running: (run.command === 'build' ? 'Usually a few minutes.' : 'A new topic usually takes 10 to 20 minutes.') + ' You can close this and keep watching: it carries on in ' + where + '.',
+      running: (run.command === 'build' ? 'Rebuilding the feed takes a few minutes.' : 'Searching YouTube and scoring every new video takes a while.') + ' You can close this and keep watching: it carries on in ' + where + '.',
       done: 'Done. Your feed is ready.',
       failed: 'The run stopped at “' + STEPS[run.step || order[0]][0] + '”. Your settings are saved; the next daily run tries again.',
       slow: 'This is taking longer than usual. Check the run in ' + where + '.',
