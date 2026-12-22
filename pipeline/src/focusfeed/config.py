@@ -104,10 +104,12 @@ def parse(raw: dict[str, object], env: dict[str, str] | None = None) -> dict[str
     return cfg
 
 
-def validate(cfg: dict[str, object]) -> list[str]:
-    """Same checks as validateSettings_ in Config.gs."""
+def validate(cfg: dict[str, object], keys=None) -> list[str]:
+    """Same checks as validateSettings_ in Config.gs. keys: check only these settings."""
     errors: list[str] = []
     for key, _, kind, extra in SETTINGS:
+        if keys is not None and key not in keys:
+            continue
         v = cfg[key]
         if extra.get("required") and not v:
             errors.append(f"{key} is empty.")
@@ -119,6 +121,6 @@ def validate(cfg: dict[str, object]) -> list[str]:
             errors.append(f'{key} "{v}" doesn\'t look right.')
         if extra.get("maxLength") and v and len(str(v)) > extra["maxLength"]:
             errors.append(f"{key} is longer than {extra['maxLength']} characters.")
-    if not cfg.get("BQ_PROJECT_ID"):
+    if keys is None and not cfg.get("BQ_PROJECT_ID"):
         errors.append("No BigQuery project: set GCP_PROJECT_ID (or BQ_PROJECT_ID in Settings).")
     return errors

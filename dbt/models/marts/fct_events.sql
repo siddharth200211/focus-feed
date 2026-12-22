@@ -8,7 +8,8 @@
     on_schema_change='append_new_columns'
   )
 }}
--- Every web app event once, with the video's channel for analysis by channel.
+-- Every web app event once, with the video's channel for analysis by channel, and who it came
+-- from: the owner, or a visitor (viewer_id is a random ID per browser, nothing personal).
 
 select
     e.event_id,
@@ -19,7 +20,9 @@ select
     e.watch_ms,
     e.position,
     e.topic,
-    v.channel_title
+    v.channel_title,
+    e.viewer_id,
+    e.viewer_id = 'owner' as is_owner
 from {{ ref('stg_events') }} as e
 left join {{ ref('dim_videos') }} as v
     on v.video_id = e.video_id and v.topic = e.topic

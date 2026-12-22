@@ -1,13 +1,17 @@
--- The newest usable score for each video, for the current topic and scoring rules
--- (prompt_version). Same logic as latest_score in apps-script/Feed.gs.
-select video_id, score, reason, model, scored_at, scored_by_python
+-- The newest usable score for each video and topic, under that topic's current scoring rules
+-- (prompt_version). Same logic as latest_score in apps-script/Feed.gs, for every topic at once.
+with rules as (
+    {{ topic_rules() }}
+)
+
+select topic, video_id, score, reason, model, scored_at, scored_by_python
 from (
     select
-        *,
-        row_number() over (partition by video_id order by scored_at desc, run_id desc) as score_rank
-    from {{ ref('stg_scored_videos') }}
-    where topic = {{ lit(var('topic')) }}
-      and prompt_version = {{ lit(var('prompt_version')) }}
-      and score is not null
+        s.*,
+        row_number() over (partition by s.topic, s.video_id order by s.scored_at desc, s.run_id desc) as score_rank
+    from {{ ref('stg_scored_videos') }} as s
+    join rules as r
+        on r.topic = s.topic and r.prompt_version = s.prompt_version
+    where s.score is not null
 ) as ranked
 where score_rank = 1

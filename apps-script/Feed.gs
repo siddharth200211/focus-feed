@@ -154,70 +154,87 @@ function doGet() {
 }
 
 /**
- * Called by the page: the next videos, best first (ties shuffled per session), skipping what
- * this session already loaded, anything disliked, and (unless includeSeen) what was watched or
- * skipped in the last 14 days. With includeSeen, liked videos come first.
- * req = { token, exclude: [videoId…], seed: string, includeSeen: boolean }
+ * Called by the page: the next videos of one topic, best first (ties shuffled per session),
+ * skipping what this session already loaded, anything disliked, and (unless includeSeen) what
+ * was watched or skipped in the last 14 days. With includeSeen, liked videos come first.
+ * req = { token, viewer, topic, exclude: [videoId…], seed: string, includeSeen: boolean }
  *
- * Visitors (no admin session) get the feed only while its topic is public, and the owner's
- * "seen" and "liked" lists don't apply to them. Videos the owner marked "not for me" stay out.
+ * Each viewer has their own seen, liked and "not for me" lists and channel boost: the owner
+ * (admin session), or a visitor's browser (a random viewer ID). Visitors may watch public topics
+ * only, and videos the owner marked "not for me" stay out for them too. On top of the score,
+ * videos that several viewers liked move up a little, and ones they disliked move down.
  */
 function getFeedPage(req) {
   req = req || {};
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const admin = isAdmin_(req.token);
-  if (!admin && !topicIsPublic_(ss, cfg.TOPIC)) return { topic: null, private: true, admin: false, more: false, videos: [] };
+  const topic = watchTopic_(watchableTopics_(ss, cfg, admin), cfg, req.topic, admin);
+  if (!topic) return { topic: null, private: true, admin, more: false, videos: [] };
   const limit = Math.max(10, Math.min(200, cfg.FEED_PAGE_SIZE || 50));
   const seed = String(req.seed || 'seed').replace(/[^A-Za-z0-9]/g, '').slice(0, 24) || 'seed';
-  const signals = viewerSignals_(ss);
-  const mine = admin ? signals : { seen: [], liked: [], disliked: signals.disliked };
-  const all = feedRows_(cfg, ss);
-  const affinity = channelAffinity_(all, signals); // step 5: channels you like rank higher
+  const events = sheetsReadTable_(ss, 'events');
+  const owner = viewerSignals_(events, OWNER);
+  const viewer = admin ? OWNER : cleanViewer_(req.viewer);
+  const mine = admin ? owner : viewer ? viewerSignals_(events, viewer) : noSignals_();
+  const all = feedRows_(cfg, ss, topic);
+  const affinity = channelAffinity_(all, mine); // step 5: channels you like rank higher
+  const crowd = crowdBoost_(events, topic);    // videos other viewers liked rank a little higher
   const skip = {}, liked = {};
-  cleanIds_(req.exclude).slice(0, 5000).concat(mine.disliked, req.includeSeen ? [] : mine.seen)
+  cleanIds_(req.exclude).slice(0, 5000).concat(mine.disliked, admin ? [] : owner.disliked, req.includeSeen ? [] : mine.seen)
     .forEach(id => { skip[id] = true; });
   mine.liked.forEach(id => { liked[id] = true; });
-  const rank = v => Number(v.score) + (affinity[v.channel_title] || 0);
+  const rank = v => Number(v.score) + (affinity[v.channel_title] || 0) + (crowd[v.video_id] || 0);
   const page = all
     .filter(v => !skip[v.video_id])
     .sort((a, b) => (req.includeSeen ? (liked[b.video_id] ? 1 : 0) - (liked[a.video_id] ? 1 : 0) : 0) ||
       (rank(b) - rank(a)) || (hashStr_(a.video_id + seed) - hashStr_(b.video_id + seed)))
     .slice(0, limit);
   return {
-    topic: cfg.TOPIC,
+    topic,
     admin,
     more: page.length === limit,
     videos: page.map(v => ({
       id: v.video_id, title: v.title || '', channel: v.channel_title || '',
       seconds: Number(v.duration_sec) || 0, score: Number(v.score), reason: v.reason || '',
-      liked: !!liked[v.video_id], boosted: (affinity[v.channel_title] || 0) > 0,
+      liked: !!liked[v.video_id], boosted: (affinity[v.channel_title] || 0) > 0, popular: (crowd[v.video_id] || 0) > 0,
     })),
   };
 }
 
-/** Every feed video for the topic. The feed is small (hundreds to a few thousand rows), so ranking happens here. */
-function feedRows_(cfg, ss) {
+/**
+ * Every feed video for a topic (default: the Settings topic). The feed is small per topic
+ * (hundreds to a few thousand rows), so ranking happens here.
+ */
+function feedRows_(cfg, ss, topic) {
+  topic = topic || cfg.TOPIC;
   if (cfg.STORAGE === 'bigquery') {
     return bqQuery_(cfg, `-- focusfeed: feed rows
 SELECT video_id, title, channel_title, duration_sec, score, reason
 FROM \`${cfg.BQ_PROJECT_ID}.${cfg.BQ_DATASET}.feed\`
 WHERE topic = @topic
-LIMIT 5000`, { topic: cfg.TOPIC });
+LIMIT 5000`, { topic });
   }
-  return sheetsReadTable_(ss || getSpreadsheet_(), 'feed').filter(v => v.topic === cfg.TOPIC);
+  return sheetsReadTable_(ss || getSpreadsheet_(), 'feed').filter(v => v.topic === topic);
 }
 
 /**
- * Called by the page: req = { token, events: [{ video_id, event_type, watch_ms, position, session_id, at }] }.
- * Only an admin session's swipes are kept for now: they shape the owner's feed and Gemini's taste
- * examples, so a visitor's swipes must not land in the same table until each viewer has an ID.
+ * Called by the page: req = { token, viewer, topic, events: [{ video_id, event_type, watch_ms, position, session_id, at }] }.
+ * Each row says who it came from: viewer_id "owner" for an admin session, else the visitor's
+ * random browser ID (no ID, no rows), and which topic was being watched (one this caller may watch).
  */
 function logEvents(req) {
   const events = req && Array.isArray(req.events) ? req.events : null;
-  if (!events || !events.length || !isAdmin_(req.token)) return 0;
+  if (!events || !events.length) return 0;
+  const admin = isAdmin_(req.token);
+  const viewer = admin ? OWNER : cleanViewer_(req.viewer);
+  if (!viewer) return 0;
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
+  const asked = String(req.topic || '').trim();
+  const topic = watchableTopics_(ss, cfg, admin).some(t => t.TOPIC === asked) ? asked : (admin ? cfg.TOPIC : null);
+  if (!topic) return 0;
+  ensureEventsTab_(ss);
   const now = Date.now();
   const rows = events.slice(0, 100).map(e => {
     if (!e || !VIDEO_ID_PATTERN.test(String(e.video_id)) || EVENT_TYPES.indexOf(e.event_type) === -1) return null;
@@ -230,12 +247,26 @@ function logEvents(req) {
       event_type: e.event_type,
       watch_ms: clampInt_(e.watch_ms, 0, 60 * 60 * 1000),
       position: clampInt_(e.position, 0, 100000),
-      topic: cfg.TOPIC,
+      topic,
       loaded_at: null,
+      viewer_id: viewer,
     };
   }).filter(Boolean);
   if (rows.length) sheetsAppendRowsAtomic_(ss, 'events', rows, cfg.LITE_MAX_ROWS);
   return rows.length;
+}
+
+/** A visitor's browser ID from the page: "v-" and 16 to 40 lowercase letters or digits. "owner" never matches. */
+function cleanViewer_(id) {
+  return typeof id === 'string' && /^v-[a-z0-9]{16,40}$/.test(id) ? id : null;
+}
+
+/** Older events tabs get the viewer_id column before the first visitor row lands (checked every 6 hours). */
+function ensureEventsTab_(ss) {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('EVENTS_TAB_OK')) return;
+  sheetsEnsureTab_(ss, 'events');
+  cache.put('EVENTS_TAB_OK', '1', 6 * 3600);
 }
 
 function cleanIds_(ids) {

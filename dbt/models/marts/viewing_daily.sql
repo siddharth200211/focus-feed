@@ -1,5 +1,6 @@
 {{ config(materialized='table') }}
--- How the feed gets used, per day (UTC) and topic: the "Viewing" page of the dashboard.
+-- How you use the feed, per day (UTC) and topic: the "Viewing" page of the dashboard. Only the
+-- owner's events; visitors are counted in visitors_daily.
 -- Every video you scroll past is logged once, as watch (on screen 3 s or more), skip or error.
 -- Likes and dislikes are net of their undo events.
 
@@ -15,6 +16,7 @@ with daily as (
         sum(case when event_type = 'dislike' then 1 when event_type = 'undislike' then -1 else 0 end) as dislikes,
         sum(case when event_type = 'watch' then coalesce(watch_ms, 0) else 0 end) as watch_ms
     from {{ ref('fct_events') }}
+    where is_owner
     group by cast(event_at as date), topic
 )
 

@@ -2,26 +2,45 @@
  * Learn.gs — pipeline step 5: what the viewer does shapes what they see next.
  *
  *  1. Channel boost   likes and longer watches lift a channel in the feed; dislikes and
- *                     quick skips lower it (applied on every page load, no AI calls).
- *  2. Taste in scoring  new videos are scored with a few liked / disliked titles in the
- *                     Gemini prompt, so the score itself learns the viewer's taste.
- *  3. Nightly load    with BigQuery storage, new rows of the events tab are batch-loaded
- *                     into the events table every night (sandbox-safe), and marked loaded.
+ *                     quick skips lower it (applied on every page load, no AI calls). Per viewer.
+ *  2. Crowd boost     a video that at least 3 viewers marked moves up (liked) or down (disliked)
+ *                     by up to 1 point, in everyone's feed. Ranking only: it never changes a score.
+ *  3. Taste in scoring  new videos are scored with a few of the owner's liked / disliked titles
+ *                     in the Gemini prompt, so the score itself learns the owner's taste.
+ *                     Visitors' marks never reach the prompt.
+ *  4. Hourly load     with BigQuery storage, new rows of the events tab are batch-loaded
+ *                     into the events table every hour (sandbox-safe), and marked loaded.
+ *
+ * Who: viewer_id is "owner" for an admin session (empty on rows from before Phase 4), or a random
+ * ID per visitor's browser.
  */
 const TASTE_EXAMPLES = 8;            // liked / disliked titles shown to Gemini
 const CHANNEL_BOOST_MAX = 2;         // a channel can move a video at most ±2 score points
-const EVENTS_LOAD_HOUR = 2;          // nightly load, script time zone
+const CROWD_MIN_VIEWERS = 3;         // viewers who marked a video before the crowd counts
+const CROWD_STEP = 0.25;             // per net like (likes minus dislikes)
+const CROWD_MAX = 1;                 // the crowd moves a video at most ±1 point
+const OWNER = 'owner';
+
+/** Who an events row came from: its viewer_id, or the owner for rows from before Phase 4. */
+function viewerOf_(e) {
+  return String((e && e.viewer_id) || '').trim() || OWNER;
+}
+
+function noSignals_() {
+  return { seen: [], liked: [], disliked: [], watches: {}, skips: {} };
+}
 
 /**
- * Everything the viewer told us, from the events tab:
+ * Everything one viewer told us, from the events tab rows:
  *  seen      watched or skipped in the last FEED_SEEN_DAYS days
  *  liked / disliked   latest like/unlike and dislike/undislike per video (newest first)
  *  watches / skips    counts per video
  */
-function viewerSignals_(ss) {
+function viewerSignals_(events, viewer) {
   const since = Date.now() - FEED_SEEN_DAYS * DAY_MS;
   const seen = {}, like = {}, dislike = {}, watches = {}, skips = {}, lastAt = {};
-  sheetsReadTable_(ss, 'events')
+  events
+    .filter(e => viewerOf_(e) === viewer)
     .sort((a, b) => Date.parse(a.event_at) - Date.parse(b.event_at))
     .forEach(e => {
       const t = e.event_type, id = e.video_id, at = Date.parse(e.event_at);
@@ -54,9 +73,35 @@ function channelAffinity_(feedRows, signals) {
   return out;
 }
 
-/** The newest liked and disliked videos (title + channel) for the scoring prompt. */
+/**
+ * Crowd boost per video for one topic: every viewer's latest like / dislike counts once. With at
+ * least CROWD_MIN_VIEWERS viewers on a video, CROWD_STEP per net like, capped at ±CROWD_MAX.
+ */
+function crowdBoost_(events, topic) {
+  const mark = {}; // video → viewer → { like, dislike }
+  events
+    .filter(e => e.topic === topic && /^(un)?(like|dislike)$/.test(e.event_type))
+    .sort((a, b) => Date.parse(a.event_at) - Date.parse(b.event_at))
+    .forEach(e => {
+      const m = mark[e.video_id] = mark[e.video_id] || {};
+      const v = m[viewerOf_(e)] = m[viewerOf_(e)] || { like: false, dislike: false };
+      if (e.event_type === 'like' || e.event_type === 'unlike') v.like = e.event_type === 'like';
+      else v.dislike = e.event_type === 'dislike';
+    });
+  const out = {};
+  Object.keys(mark).forEach(id => {
+    const votes = Object.keys(mark[id]).map(k => mark[id][k]).filter(v => v.like || v.dislike);
+    if (votes.length < CROWD_MIN_VIEWERS) return;
+    const net = votes.filter(v => v.like).length - votes.filter(v => v.dislike).length;
+    const boost = Math.max(-CROWD_MAX, Math.min(CROWD_MAX, CROWD_STEP * net));
+    if (boost) out[id] = boost;
+  });
+  return out;
+}
+
+/** The owner's newest liked and disliked videos (title + channel) for the scoring prompt. */
 function tasteProfile_(cfg, ss) {
-  const signals = viewerSignals_(ss);
+  const signals = viewerSignals_(sheetsReadTable_(ss, 'events'), OWNER);
   if (!signals.liked.length && !signals.disliked.length) return null;
   const byId = {};
   feedRows_(cfg, ss).forEach(v => { byId[v.video_id] = v; });
@@ -66,7 +111,7 @@ function tasteProfile_(cfg, ss) {
   return taste.liked.length || taste.disliked.length ? taste : null;
 }
 
-/* ---------- 3. nightly events load (BigQuery storage) ---------- */
+/* ---------- 4. hourly events load (BigQuery storage) ---------- */
 
 function runLoadEvents(e) {
   if (!trustedCaller_(e)) return refused_('runLoadEvents');
@@ -132,6 +177,7 @@ function loadEvents_() {
       });
       run.rows_in = pending.length;
       if (pending.length) {
+        bqEnsureTable_(cfg.BQ_PROJECT_ID, cfg.BQ_DATASET, 'events'); // newer columns (viewer_id) before loading them
         run.rows_out = bqLoadRows_(cfg, 'events', pending.map(p => p.o), run.run_id);
         const marks = values.map(r => [r[loadedCol]]);
         pending.forEach(p => { marks[p.i] = [stamp]; });

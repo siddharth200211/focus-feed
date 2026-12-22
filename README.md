@@ -7,7 +7,7 @@ Under the hood it's a small data pipeline, built twice. A daily job collects Sho
 - **Phase 1** runs the whole pipeline in Google Apps Script, so it needs nothing but a Google account (with Google Sheets or BigQuery as storage).
 - **Phase 2** moves collect, score and the feed build to **Python + dbt on GitHub Actions**, against the same tables, settings and web app.
 - **Phase 3** lets you switch topics from your phone: saved topics behind admin sign-in, Gemini-suggested search phrases and rules, and a pipeline run started from the app ([below](#switch-topics-from-the-app-phase-3)).
-- **Phase 4 (in progress)** opens the app to anyone with the link: public and private topics, admin sign-in with a password and an emailed code, and an access log ([plan](docs/phase4-plan.md)).
+- **Phase 4 (in progress)** opens the app to anyone with the link: public and private topics, admin sign-in with a password and an emailed code, an access log, and a feed per viewer: everyone picks their own topic and gets their own history ([plan](docs/phase4-plan.md)).
 - **Airflow (optional):** the same three steps as an Airflow DAG on your own computer, in Docker ([airflow/](airflow/README.md)).
 
 > **Status (November 2026):** Phase 2 runs FocusFeed. It ran every day beside Phase 1 in its own dataset for four days, the two feeds were compared, and on 18 November it took over the main dataset. Apps Script still serves the web app, holds the Settings tab and loads events every night. See [Validating the migration](#validating-the-migration) for how the switch was checked.
@@ -27,7 +27,7 @@ flowchart LR
   B --> M[(dim_videos · fct_events<br/>viewing_daily · engagement_by_score<br/>pipeline_daily · snap_video_stats)]
   F --> W[Swipe web app]
   W --> ET[events tab]
-  ET -->|nightly load| EV[(events)]
+  ET -->|hourly load| EV[(events)]
   EV --> B
   ET -. likes and dislikes .-> S
 ```
@@ -71,7 +71,7 @@ flowchart LR
   SC -->|score ≥ 7 and embeddable| F[(feed)]
   F -->|50 at a time| W[Swipe web app]
   W -->|watch / skip| E[events tab]
-  E -->|nightly batch load| EV[(events)]
+  E -->|hourly batch load| EV[(events)]
 ```
 
 | Step | What happens | Runs |
@@ -80,7 +80,7 @@ flowchart LR
 | 2. Score | Gemini rates each new feed-eligible video (embeddable, ≤ 3 min) 0–10 for how useful it is for learning the topic, 25 per call, with a one-line reason. Each video is scored once per prompt version. If a model is overloaded or out of quota it switches to the next model in `GEMINI_FALLBACK_MODELS`; scores are saved every 2 batches, and a run near Apps Script's 6-minute limit pauses and continues itself a minute later | An hour after collect |
 | 3. Store | `raw_videos` → `scored_videos` → `feed`, plus `pipeline_runs` for monitoring | Each run |
 | 4. Show | Swipe UI with embedded players. Opens on a phone with no login | On demand |
-| 5. Learn | Likes and longer watches lift a channel in your feed, dislikes and quick skips lower it (at most ±2 points, so relevance still leads). New videos are scored with your liked / disliked titles in Gemini's prompt. With BigQuery, new events are batch-loaded into `events` every night | Page load / score run / ~02:00 |
+| 5. Learn | Likes and longer watches lift a channel in your feed, dislikes and quick skips lower it (at most ±2 points, so relevance still leads). New videos are scored with your liked / disliked titles in Gemini's prompt. With BigQuery, new events are batch-loaded into `events` every hour | Page load / score run / hourly |
 
 Each step is a separate job. In Phase 2, steps 1–3 run in GitHub Actions ([`pipeline/`](pipeline) and [`dbt/`](dbt)); steps 4 and 5 stay in Apps Script. The `PIPELINE` setting decides which phase runs steps 1–3.
 
@@ -134,7 +134,9 @@ The gear button at the top of the feed opens your saved topics. Pick one and the
 
 The row of the topic you're watching always mirrors Settings, so edits made in the sheet are kept when you switch away. Videos and scores of other topics stay in storage, which is why switching back is quick.
 
-**Who can do what:** visitors (anyone with the link) watch public topics; for now their likes and skips are not kept, so they can't change your feed or Gemini's taste examples (per-viewer feeds come in [Phase 4](docs/phase4-plan.md)). Everything that changes a topic needs an admin session. Every sign-in step and every change is written to the **access_log** tab: time, who, what, the result and the browser's description of the device (Apps Script doesn't give a web app the visitor's IP address).
+**Who can do what:** visitors (anyone with the link) pick any public topic and watch it; the featured one is where new visitors start. Each browser gets a random viewer ID (nothing personal), so every viewer has their own seen, liked and "not for me" lists, and their swipes are logged with that ID. A video that at least 3 viewers marked moves up (liked) or down (disliked) by up to one point in everyone's feed; that's ranking only, and only the owner's marks reach Gemini's taste examples. Everything that changes a topic needs an admin session. Every sign-in step and every change is written to the **access_log** tab: time, who, what, the result and the browser's description of the device (Apps Script doesn't give a web app the visitor's IP address).
+
+**The feed holds every topic.** The dbt build makes the `feed` table for every row of the Topics tab, each under its own rules, so switching what you watch needs no pipeline run. The topic in Settings is the *daily* topic: the one the pipeline collects and scores new videos for. In the app, **Watch** switches what you watch, **Collect daily** makes a topic the daily one, and **Set up this feed** runs the pipeline for a topic that has no videos yet. Visitors' events are kept apart in the marts: `viewing_daily` and `engagement_by_score` are yours, `visitors_daily` counts visitors.
 
 **Security notes:** every public function of an Apps Script web app can be called from the browser with `google.script.run`. The settings functions check the admin session first; Setup, Check setup and the key, password and GitHub prompts refuse to run outside the sheet's menu; and the pipeline jobs and emails (`runCollect`, `runScore`, `checkPipelineHealth` and friends) only run for the menu, the script editor, or one of the project's own triggers, whose ID a browser can't know.
 
@@ -179,7 +181,7 @@ Everything is configured in the **Settings** tab. The six topic rows (`TOPIC`, `
 | YouTube Data API | 10,000 units a day | 50 searches × 100 units, plus about 1 unit per 50 video lookups. Roughly 5,100 a day |
 | Gemini API | Free tier on a no-billing project | About 2,500 videos a day ÷ 25 per call. Roughly 100 calls a day |
 | BigQuery | Sandbox, or the free tier after billing | A few MB a day |
-| Apps Script | Consumer account limits | The web app and the nightly events load (plus the daily jobs while `PIPELINE` is `apps_script`) |
+| Apps Script | Consumer account limits | The web app and the hourly events load (plus the daily jobs while `PIPELINE` is `apps_script`) |
 | GitHub Actions | Free for public repositories | Phase 2: one daily run of a few minutes, plus tests on each push |
 | BigQuery with billing (Phase 2) | 10 GB storage and 1 TB queries a month | About 60 MB of queries a day, capped by a 1 GB per-query limit and a 30 GB/day project quota |
 
@@ -213,7 +215,7 @@ apps-script/          Phase 1, and the web app + Settings for both phases
   Gemini.gs           Gemini client: JSON-schema output, retries, rate-limit handling
   Score.gs            step 2: unscored candidates → Gemini in batches → scored_videos
   Feed.gs             step 3: latest score ≥ MIN_SCORE → feed; step 4: doGet, getFeedPage, logEvents
-  Learn.gs            step 5: viewer signals, channel boost, taste profile, nightly events load
+  Learn.gs            step 5: per-viewer signals, channel and crowd boost, taste profile, hourly events load
   Index.html          the swipe page: scroll-snap cards, YouTube IFrame API player, event logging, settings panel
   Topics.gs           Phase 3: Topics tab, public/private topics, Gemini topic suggestions, switching + starting the pipeline run
   Admin.gs            Phase 4: admin sign-in (password + emailed code), sessions, access log
@@ -243,7 +245,7 @@ Schema changes are **additive only**: add columns at the end; Setup (Phase 1) an
 - **Monitoring (done):** a Data Studio dashboard on `pipeline_daily` and the feed: runs, failures and rows written per day, and the feed with Gemini's reasons.
 - **Airflow (December 2026):** the same pipeline as an Airflow DAG, run locally in Docker with service-account impersonation ([airflow/](airflow/README.md)).
 - **Phase 3 (done, December 2026):** change topics from the app instead of the sheet: saved topics, a protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan and design](docs/phase3-plan.md)).
-- **Phase 4 (in progress):** open the app to anyone with the link: admin sign-in and public/private topics (done), then per-viewer feeds, topic requests with a queue for the YouTube quota, and an email when a requested feed is ready ([plan](docs/phase4-plan.md)).
+- **Phase 4 (in progress):** open the app to anyone with the link: admin sign-in and public/private topics (done), a feed per viewer with every topic in the feed (done), then topic requests with a queue for the YouTube quota and an email when a requested feed is ready ([plan](docs/phase4-plan.md)).
 - **Finishing touches (done, December 2026):** video stats history as a dbt snapshot (SCD2), a daily email when the pipeline failed or didn't run, viewing marts and a "Viewing" dashboard page, and a DAG integrity check in CI.
 - **Next:** for broad topics, a few Gemini-written multiple-choice questions that narrow the topic down before the first collect.
 

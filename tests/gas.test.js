@@ -154,6 +154,13 @@ function fakeBigQuery({ sandbox = true, projects = ['my-project'] } = {}) {
           return { jobComplete: true, jobReference: { projectId: p, jobId: 'runs', location: 'US' }, schema: { fields: f.map(([name, type]) => ({ name, type })) },
             rows: rows.length ? rows.map(r => ({ f: f.map(([n, ty]) => ({ v: r[n] === null || r[n] === undefined ? null : ty === 'TIMESTAMP' ? String(Date.parse(r[n]) / 1000) : String(r[n]) })) })) : undefined };
         }
+        if (/^-- focusfeed: feed counts\n/.test(req.query)) {
+          assert.deepEqual(Object.keys(prm), []);
+          const n = {};
+          (store.rows.feed || []).forEach(v => { n[v.topic] = (n[v.topic] || 0) + 1; });
+          return { jobComplete: true, jobReference: { projectId: p, jobId: 'counts', location: 'US' }, schema: { fields: [{ name: 'topic', type: 'STRING' }, { name: 'n', type: 'INTEGER' }] },
+            rows: Object.keys(n).length ? Object.keys(n).map(t => ({ f: [{ v: t }, { v: String(n[t]) }] })) : undefined };
+        }
         if (/^-- focusfeed: topic has scores\n/.test(req.query)) {
           assert.deepEqual(Object.keys(prm).sort(), ['prompt_version', 'topic']);
           const n = (store.rows.scored_videos || []).filter(s => s.topic === prm.topic && s.prompt_version === prm.prompt_version && s.score !== null).length;
@@ -337,7 +344,7 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
       getService: () => ({ getUrl: () => webAppUrl.value }),
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger: t => triggers.splice(triggers.indexOf(t), 1),
-      newTrigger: fn => { const uid = String(1e9 + triggers.length + Math.floor(Math.random() * 1e6)); const t = { fn, uid, getHandlerFunction: () => fn, getUniqueId: () => uid }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
+      newTrigger: fn => { const uid = String(1e9 + triggers.length + Math.floor(Math.random() * 1e6)); const t = { fn, uid, getHandlerFunction: () => fn, getUniqueId: () => uid }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), everyHours: n => (t.everyHours = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
     },
     HtmlService: {
       createHtmlOutputFromFile: name => { const o = { name, meta: {}, setTitle: t => (o.title = t, o), setFaviconUrl: u => (o.favicon = u, o), addMetaTag: (k, v) => { assert.ok(ALLOWED_META.includes(k), `Apps Script rejects meta tag ${k}`); o.meta[k] = v; return o; }, getContent: () => fs.readFileSync(path.join(DIR, name + '.html'), 'utf8') }; return o; },
@@ -1280,7 +1287,7 @@ test('getFeedPage (bigquery): 50 at a time, best first, skipping what this sessi
   assert.equal(p1.more, env.bq.rows.feed.length > 50);
   const scores = p1.videos.map(v => v.score);
   assert.deepEqual(scores, scores.slice().sort((a, b) => b - a), 'best first');
-  assert.deepEqual(Object.keys(p1.videos[0]).sort(), ['boosted', 'channel', 'id', 'liked', 'reason', 'score', 'seconds', 'title']);
+  assert.deepEqual(Object.keys(p1.videos[0]).sort(), ['boosted', 'channel', 'id', 'liked', 'popular', 'reason', 'score', 'seconds', 'title']);
   const p2 = env.run(`getFeedPage({ token: __admin(), seed: "abc", exclude: ${JSON.stringify(p1.videos.map(v => v.id))} })`);
   assert.ok(p2.videos.every(v => !p1.videos.some(x => x.id === v.id)), 'no repeats in a session');
 });
@@ -1474,12 +1481,12 @@ test('learn: nightly load copies new events to BigQuery once and stamps them', (
   assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === ids[0]));
 });
 
-test('learn: Setup schedules the nightly load only with BigQuery storage', () => {
+test('learn: Setup schedules the hourly load only with BigQuery storage', () => {
   const bq = bigQueryEnv();
   bq.run('setup()');
   assert.equal(bq.triggers.filter(t => t.fn === 'runLoadEvents').length, 1);
-  assert.equal(bq.triggers.find(t => t.fn === 'runLoadEvents').atHour, 2);
-  assert.match(bq.lastAlert().msg, /Nightly events load scheduled daily around 2:00/);
+  assert.equal(bq.triggers.find(t => t.fn === 'runLoadEvents').everyHours, 1);
+  assert.match(bq.lastAlert().msg, /Events load into BigQuery scheduled every hour/);
   const sheets = load({ prompts: ['TOEFL'] });
   sheets.run('setup()');
   assert.equal(sheets.triggers.filter(t => t.fn === 'runLoadEvents').length, 0);
@@ -1487,11 +1494,11 @@ test('learn: Setup schedules the nightly load only with BigQuery storage', () =>
   assert.match(sheets.lastAlert().msg, /events tab is the events table/);
 });
 
-test('learn: checkSetup shows the nightly load', () => {
+test('learn: checkSetup shows the hourly load', () => {
   const env = feedEnv();
   env.run('runLoadEvents()');
   env.run('checkSetup()');
-  assert.match(env.lastAlert().msg, /✓ Nightly events load scheduled \(around 2:00\)/);
+  assert.match(env.lastAlert().msg, /✓ Events load into BigQuery scheduled every hour/);
   assert.match(env.lastAlert().msg, /✓ Last events load: .* UTC, ok, 0 events/);
 });
 
@@ -2093,7 +2100,7 @@ test('web app: the settings panel only calls functions that need an admin sessio
   });
   // everything else the page calls is open by design, and changes nothing
   const plain = [...html.matchAll(/\bcall\('(\w+)'/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(plain)].sort(), ['adminSignIn', 'adminSignOut', 'adminVerifyCode', 'getFeedPage', 'logEvents']);
+  assert.deepEqual([...new Set(plain)].sort(), ['adminSignIn', 'adminSignOut', 'adminVerifyCode', 'getFeedPage', 'getWatchList', 'logEvents']);
   assert.equal(env.gh.dispatches.length, 0);
   assert.equal(env.topicsTab().rows().length, 1);
 });
@@ -2173,6 +2180,136 @@ test('Gemini (Apps Script): a request that times out is retried like an overload
   assert.deepEqual(env.sleeps, [5000]);
   hang = 99;
   assert.throws(() => env.call('suggestTopic', { description: 'SQL joins for interviews' }), /Gemini couldn't suggest anything just now \(no answer from Gemini \(Timeout/);
+});
+
+/* ---------- Phase 4c: every topic in the feed, a topic and a history per viewer ---------- */
+
+const VISITOR_A = 'v-' + 'a'.repeat(24);
+const VISITOR_B = 'v-' + 'b'.repeat(24);
+const VISITOR_C = 'v-' + 'c'.repeat(24);
+
+/** topicsEnv plus a second topic, SQL, already in the feed (as the dbt build makes it for every topic), both public, SQL featured. */
+function viewersEnv() {
+  const env = topicsEnv();
+  env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { visibility: 'public', featured: true }) });
+  const toefl = env.call('getSettingsPage').topics.find(t => t.TOPIC === 'TOEFL');
+  env.call('saveTopic', { topic: Object.assign({}, toefl, { visibility: 'public' }), original: 'TOEFL' });
+  env.bq.rows.feed.push(...Array.from({ length: 30 }, (_, i) => ({
+    video_id: `sql${String(i).padStart(8, '0')}`, topic: 'SQL window functions', title: `SQL lesson ${i}`, channel_title: `SQL channel ${i % 5}`,
+    duration_sec: 50, published_at: null, score: 10 - (i % 4), reason: 'Real queries.', first_seen_at: new Date().toISOString(), built_at: new Date().toISOString(),
+  })));
+  env.page = req => env.run(`getFeedPage(${JSON.stringify(Object.assign({ seed: 's' }, req))})`);
+  env.log = (req, events) => env.run(`logEvents(${JSON.stringify(Object.assign({}, req, { events: events.map((e, i) => Object.assign({ watch_ms: 4000, position: i, session_id: 'sess123456', at: new Date(Date.now() + i).toISOString() }, e)) }))})`);
+  env.events = () => env.run('sheetsReadTable_(getSpreadsheet_(), "events")');
+  return env;
+}
+
+test('viewers: visitors pick any public topic; the featured one comes first; private topics never show', () => {
+  const env = viewersEnv();
+  const list = env.run('getWatchList({})');
+  assert.deepEqual(list, { admin: false, current: 'SQL window functions', topics: [{ TOPIC: 'SQL window functions', featured: true }, { TOPIC: 'TOEFL', featured: false }] });
+  assert.equal(env.page({ viewer: VISITOR_A }).topic, 'SQL window functions', 'new visitors start on the featured topic');
+  const toefl = env.page({ viewer: VISITOR_A, topic: 'TOEFL' });
+  assert.equal(toefl.topic, 'TOEFL');
+  assert.ok(toefl.videos.length > 0 && toefl.videos.every(v => !v.id.startsWith('sql')));
+  assert.ok(env.page({ viewer: VISITOR_A }).videos.every(v => v.id.startsWith('sql')));
+
+  const toeflRow = env.call('getSettingsPage').topics.find(t => t.TOPIC === 'TOEFL');
+  env.call('saveTopic', { topic: Object.assign({}, toeflRow, { visibility: 'private' }), original: 'TOEFL' });
+  assert.equal(env.page({ viewer: VISITOR_A, topic: 'TOEFL' }).topic, 'SQL window functions', 'a private topic falls back to the featured one');
+  assert.deepEqual(env.run('getWatchList({ topic: "TOEFL" })').topics.map(t => t.TOPIC), ['SQL window functions']);
+  assert.equal(env.page({ token: env.admin(), topic: 'TOEFL' }).topic, 'TOEFL', 'the admin watches private topics too');
+  const admin = env.run(`getWatchList({ token: '${env.admin()}' })`);
+  assert.deepEqual(admin.topics.map(t => [t.TOPIC, t.visibility, t.featured, t.daily]), [['SQL window functions', 'public', true, false], ['TOEFL', 'private', false, true]]);
+  assert.equal(admin.current, 'TOEFL', 'the admin starts on the daily topic');
+});
+
+test('viewers: one featured topic at a time, and only a public one', () => {
+  const env = viewersEnv();
+  const toefl = env.call('getSettingsPage').topics.find(t => t.TOPIC === 'TOEFL');
+  env.call('saveTopic', { topic: Object.assign({}, toefl, { featured: true }), original: 'TOEFL' });
+  assert.deepEqual(env.call('getSettingsPage').topics.map(t => [t.TOPIC, t.featured]).sort(), [['SQL window functions', false], ['TOEFL', true]]);
+  env.call('saveTopic', { topic: Object.assign({}, toefl, { featured: true, visibility: 'private' }), original: 'TOEFL' });
+  assert.deepEqual(env.call('getSettingsPage').topics.map(t => [t.TOPIC, t.featured]).sort(), [['SQL window functions', false], ['TOEFL', false]], 'a private topic is never featured');
+  assert.equal(env.page({ viewer: VISITOR_A }).topic, 'SQL window functions', 'no featured topic: the first public one');
+});
+
+test('viewers: each one has their own seen and liked lists; the owner\'s "not for me" stays out for everyone', () => {
+  const env = viewersEnv();
+  const sql = { topic: 'SQL window functions' };
+  const first = env.page(Object.assign({ viewer: VISITOR_A }, sql)).videos.map(v => v.id);
+  assert.equal(env.log(Object.assign({ viewer: VISITOR_A }, sql), [{ video_id: first[0], event_type: 'watch' }, { video_id: first[1], event_type: 'like' }]), 2);
+  assert.ok(!env.page(Object.assign({ viewer: VISITOR_A }, sql)).videos.some(v => v.id === first[0]), 'hidden for A, who watched it');
+  assert.ok(env.page(Object.assign({ viewer: VISITOR_B }, sql)).videos.some(v => v.id === first[0]), 'still there for B');
+  assert.ok(env.page(Object.assign({ token: env.admin() }, sql)).videos.some(v => v.id === first[0]), 'and for the owner');
+  assert.equal(env.page(Object.assign({ viewer: VISITOR_A, includeSeen: true }, sql)).videos.find(v => v.id === first[1]).liked, true);
+  assert.equal(env.page(Object.assign({ viewer: VISITOR_B, includeSeen: true }, sql)).videos.find(v => v.id === first[1]).liked, false);
+
+  env.log(Object.assign({ token: env.admin() }, sql), [{ video_id: first[2], event_type: 'dislike' }]);
+  assert.ok(!env.page(Object.assign({ viewer: VISITOR_B }, sql)).videos.some(v => v.id === first[2]), 'the owner curates: "not for me" hides it for visitors too');
+
+  const rows = env.events();
+  assert.deepEqual(rows.map(r => [r.viewer_id, r.topic, r.event_type]), [
+    [VISITOR_A, 'SQL window functions', 'watch'], [VISITOR_A, 'SQL window functions', 'like'], ['owner', 'SQL window functions', 'dislike']]);
+  assert.equal(env.run('tasteProfile_(readSettings_(getSpreadsheet_()), getSpreadsheet_())'), null, "visitors' likes never reach Gemini's taste examples");
+});
+
+test('viewers: events need a valid browser ID and a topic that caller may watch', () => {
+  const env = viewersEnv();
+  const e = [{ video_id: 'sql00000001', event_type: 'like' }];
+  assert.equal(env.log({ topic: 'SQL window functions' }, e), 0, 'no viewer ID');
+  ['owner', 'v-short', 'V-' + 'A'.repeat(24), 'x'.repeat(30)].forEach(viewer => assert.equal(env.log({ viewer, topic: 'SQL window functions' }, e), 0, viewer));
+  const toefl = env.call('getSettingsPage').topics.find(t => t.TOPIC === 'TOEFL');
+  env.call('saveTopic', { topic: Object.assign({}, toefl, { visibility: 'private' }), original: 'TOEFL' });
+  assert.equal(env.log({ viewer: VISITOR_A, topic: 'TOEFL' }, e), 0, 'a visitor can\'t log against a private topic');
+  assert.equal(env.log({ viewer: VISITOR_A, topic: 'Made up' }, e), 0);
+  assert.equal(env.log({ token: env.admin(), topic: 'Made up' }, e), 1, 'the admin falls back to the daily topic');
+  assert.deepEqual(env.events().map(r => [r.viewer_id, r.topic]), [['owner', 'TOEFL']]);
+});
+
+test('viewers: a video several viewers liked moves up for everyone (ranking only); two viewers are not a crowd', () => {
+  const env = viewersEnv();
+  env.setSetting('FEED_PAGE_SIZE', 200);
+  const sql = { topic: 'SQL window functions' };
+  const order = () => env.page(Object.assign({ viewer: VISITOR_C }, sql)).videos;
+  const before = order();
+  const low = before[before.length - 1]; // the lowest-ranked video
+  [VISITOR_A, VISITOR_B].forEach(viewer => env.log(Object.assign({ viewer }, sql), [{ video_id: low.id, event_type: 'like' }]));
+  assert.equal(order().findIndex(v => v.id === low.id), before.length - 1, 'two likes: no change');
+  env.log(Object.assign({ token: env.admin() }, sql), [{ video_id: low.id, event_type: 'like' }]);
+  const after = order();
+  const moved = after.find(v => v.id === low.id);
+  assert.ok(after.indexOf(moved) < before.length - 1, 'three viewers liked it: it moves up');
+  assert.equal(moved.popular, true);
+  assert.equal(moved.score, low.score, 'the score itself never changes');
+  assert.deepEqual(env.run('crowdBoost_(sheetsReadTable_(getSpreadsheet_(), "events"), "SQL window functions")'), { [low.id]: 0.75 });
+  env.log(Object.assign({ viewer: VISITOR_A }, sql), [{ video_id: low.id, event_type: 'unlike' }, { video_id: low.id, event_type: 'dislike' }]);
+  assert.deepEqual(env.run('crowdBoost_(sheetsReadTable_(getSpreadsheet_(), "events"), "SQL window functions")'), { [low.id]: 0.25 }, 'latest mark per viewer: 2 likes, 1 dislike');
+});
+
+test('viewers: an older events tab gets the viewer_id column before the first visitor row; the hourly load carries it to BigQuery', () => {
+  const env = viewersEnv();
+  const tab = env.book.getSheetByName('events');
+  const col = tab.header().indexOf('viewer_id') + 1;
+  tab.getRange(1, col).setValue(''); // a tab from before Phase 4
+  delete env.cache.EVENTS_TAB_OK;
+  const table = env.bq.tables['my-project.focus_feed.events'];
+  table.schema.fields = table.schema.fields.filter(f => f.name !== 'viewer_id'); // and a table from before Phase 4
+  assert.equal(env.log({ viewer: VISITOR_A, topic: 'SQL window functions' }, [{ video_id: 'sql00000001', event_type: 'watch' }]), 1);
+  assert.equal(tab.header().at(-1), 'viewer_id');
+  assert.equal(env.events()[0].viewer_id, VISITOR_A);
+  env.run('runLoadEvents()');
+  assert.ok(table.schema.fields.some(f => f.name === 'viewer_id' && f.mode === 'NULLABLE'), 'column added before the load');
+  assert.deepEqual(env.bq.rows.events.map(r => [r.viewer_id, r.topic]), [[VISITOR_A, 'SQL window functions']]);
+});
+
+test('viewers: the settings screen knows how many videos each topic has in the feed', () => {
+  const env = viewersEnv();
+  const page = env.call('getSettingsPage');
+  assert.equal(page.feedCounts['SQL window functions'], 30);
+  assert.ok(page.feedCounts.TOEFL > 0);
+  env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { TOPIC: 'Brand new' }) });
+  assert.equal(env.call('getSettingsPage').feedCounts['Brand new'], undefined, 'not set up yet');
 });
 
 test('topics (sheets storage): Settings-tab edits are kept when you switch away; renaming the showing topic renames it', () => {

@@ -9,7 +9,7 @@
  *   FocusFeed → Run collect now        pipeline step 1 on demand (it also runs daily)
  *   FocusFeed → Run score now          pipeline step 2 on demand (daily, an hour after collect)
  *   FocusFeed → Build feed now         pipeline step 3 on demand (also runs after every score run)
- *   FocusFeed → Load events now        step 5: events tab → BigQuery (also runs nightly)
+ *   FocusFeed → Load events now        step 5: events tab → BigQuery (also runs every hour)
  *   FocusFeed → Open feed              link to the web app (step 4)
  *   FocusFeed → Check setup            read-only health check: account, settings, APIs, tables
  *
@@ -123,7 +123,7 @@ function setupInner_() {
     out.push(ensureDailyTrigger_('runCollect', cfg.COLLECT_HOUR, 'Daily collect'));
     out.push(ensureDailyTrigger_('runScore', (cfg.COLLECT_HOUR + 1) % 24, 'Daily score'));
   }
-  if (cfg.STORAGE === 'bigquery') out.push(ensureDailyTrigger_('runLoadEvents', EVENTS_LOAD_HOUR, 'Nightly events load'));
+  if (cfg.STORAGE === 'bigquery') out.push(ensureHourlyTrigger_('runLoadEvents', 'Events load into BigQuery'));
   else deleteTriggersFor_('runLoadEvents');
   out.push(ensureDailyTrigger_('checkPipelineHealth', (cfg.COLLECT_HOUR + ALERT_DELAY_HOURS) % 24,
     'Pipeline check (emails you if a step failed or didn\'t run)'));
@@ -231,8 +231,8 @@ function checkSetup() {
     }
   });
   if (cfg && cfg.STORAGE === 'bigquery') {
-    const nightly = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'runLoadEvents');
-    out.push(nightly ? `✓ Nightly events load scheduled (around ${EVENTS_LOAD_HOUR}:00)` : '✗ Nightly events load not scheduled — run Setup');
+    const hourly = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'runLoadEvents');
+    out.push(hourly ? '✓ Events load into BigQuery scheduled every hour' : '✗ Events load not scheduled — run Setup');
     const lastLoad = lastRun_('load_events');
     if (lastLoad) out.push(`${lastLoad.status === 'ok' ? '✓' : '✗'} Last events load: ${String(lastLoad.at).slice(0, 16).replace('T', ' ')} UTC, ${lastLoad.status}, ${lastLoad.rows} events`);
   }
@@ -291,6 +291,12 @@ function checkSetup() {
 /* ---------- triggers ---------- */
 
 /** One daily trigger per handler: replaces any existing one so Setup can be re-run safely. */
+function ensureHourlyTrigger_(handler, label) {
+  deleteTriggersFor_(handler);
+  ScriptApp.newTrigger(handler).timeBased().everyHours(1).create();
+  return `✓ ${label} scheduled every hour`;
+}
+
 function ensureDailyTrigger_(handler, hour, label) {
   deleteTriggersFor_(handler);
   ScriptApp.newTrigger(handler).timeBased().everyDays(1).atHour(hour).create();

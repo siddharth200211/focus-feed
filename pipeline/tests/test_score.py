@@ -219,6 +219,22 @@ def test_taste_from_the_events_tab_goes_into_the_prompt(cfg):
     assert "taste: 1 liked, 0 disliked examples in the prompt" in s["notes"]
 
 
+def test_only_the_owners_marks_reach_the_prompt(cfg):
+    """Visitors' likes shape their own feeds and the ranking, never Gemini's taste examples."""
+    store = ScoreStore(10, titles=["mine_liked", "visitor_liked"])
+    now = "2026-11-14T09:00:00.000Z"
+    events = [
+        {"video_id": "mine_liked", "event_type": "like", "event_at": now, "viewer_id": "owner"},
+        {"video_id": "visitor_liked", "event_type": "like", "event_at": now, "viewer_id": "v-abc123def456ghi7"},
+        {"video_id": "old_row_disliked", "event_type": "dislike", "event_at": now},  # before Phase 4: the owner
+    ]
+    assert [e["video_id"] for e in score.owner_events(events)] == ["mine_liked", "old_row_disliked"]
+    gem = FakeGemini()
+    run(cfg, store, gem, events=lambda: events)
+    prompt = gem.calls[0]["system"]
+    assert "liked mine_liked" in prompt and "liked visitor_liked" not in prompt
+
+
 def test_unreadable_events_tab_only_skips_the_taste(cfg):
     def boom():
         raise RuntimeError("403 Forbidden")

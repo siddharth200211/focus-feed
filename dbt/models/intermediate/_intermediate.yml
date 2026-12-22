@@ -3,11 +3,16 @@ version: 2
 models:
   - name: int_latest_scores
     description: >
-      Newest non-null score per video for the current topic and prompt version. Changing the
-      scoring rules in Settings changes prompt_version, so old scores drop out until re-scored.
+      Newest non-null score per video and topic, for every topic the feed is built for, under that
+      topic's prompt version. Changing a topic's scoring rules changes its prompt_version, so its
+      old scores drop out until re-scored.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [topic, video_id]
     columns:
       - name: video_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
 
   - name: int_video_stats
     description: >

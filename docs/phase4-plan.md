@@ -1,6 +1,11 @@
 # Phase 4 plan: open FocusFeed to anyone with the link
 
-**Status (22 Dec 2026):** 4a (Gemini timeouts) and 4b (admin sign-in, guards, public/private topics) are done. Next: 4c.
+**Status (22 Dec 2026):** 4a (Gemini timeouts), 4b (admin sign-in, guards, public/private topics) and 4c (a feed per viewer) are done. Next: 4d.
+
+How 4c turned out, where it differs from the plan below:
+- The topics' rules reach dbt as a `topics` var (one entry per Topics row) instead of a `topic_settings` table: nothing new to create in BigQuery, and each build is reproducible from its vars.
+- The crowd boost is computed in the app from the events tab, so it's live, not daily: it needs no `video_crowd` model.
+- Settings → TOPIC stays, as the *daily* topic (the one the pipeline collects for). Watching any topic needs no run.
 
 **The idea.** I post the app link on LinkedIn. Anyone who clicks it lands in the app, with no sign-in needed to watch. They can:
 - watch my public topics (PySpark, Power Query, SQL…)
@@ -140,7 +145,7 @@ GitHub's cron stays as a backup and skips itself if the refresh already ran. Las
 | 4d | Topic requests with email codes, Gemini topic check, queue, dispatcher, ready emails, limits from step 5 | medium | a third request in a day waits, starts by itself after the reset, and emails its owner |
 | 4e | Cache for spikes, privacy note, tests, README, LinkedIn launch post with the link | small | CI green; load test of 30 quick page loads passes |
 
-**Don't post the link before 4c is live.** After 4b, visitors only see the one feed showing, and only while its topic is public; their swipes are dropped until each viewer has an ID.
+**Posting the link:** from 4c on, visitors can watch every public topic with their own history. Requests for new topics come with 4d.
 
 ## 11. Tests to add
 

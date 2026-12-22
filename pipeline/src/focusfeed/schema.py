@@ -60,7 +60,7 @@ TABLES = {
         ],
     },
     "events": {
-        "description": "What the viewer did in the web app (impression, watch, skip). Lands in the events tab, loaded into BigQuery nightly.",
+        "description": "What the viewer did in the web app (impression, watch, skip). Lands in the events tab, loaded into BigQuery every hour.",
         "partition_field": "event_at",
         "cluster_fields": ["video_id"],
         "fields": [
@@ -72,7 +72,8 @@ TABLES = {
             ("watch_ms", "INT64", "NULLABLE", "Time on the video before moving on"),
             ("position", "INT64", "NULLABLE", "Index of the video in the feed"),
             ("topic", "STRING", "NULLABLE", ""),
-            ("loaded_at", "TIMESTAMP", "NULLABLE", "Set by the nightly load"),
+            ("loaded_at", "TIMESTAMP", "NULLABLE", "Set by the load into BigQuery"),
+            ("viewer_id", "STRING", "NULLABLE", "owner, or a random ID per visitor's browser (empty before Phase 4: the owner)"),
         ],
     },
     "pipeline_runs": {

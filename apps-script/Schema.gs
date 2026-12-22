@@ -65,7 +65,7 @@ const TABLES = {
     ],
   },
   events: {
-    description: 'What the viewer did in the web app (impression, watch, skip). Lands in the events tab, loaded into BigQuery nightly.',
+    description: 'What the viewer did in the web app (impression, watch, skip). Lands in the events tab, loaded into BigQuery every hour.',
     partitionField: 'event_at',
     clusterFields: ['video_id'],
     fields: [
@@ -77,7 +77,8 @@ const TABLES = {
       ['watch_ms', 'INT64', 'NULLABLE', 'Time on the video before moving on'],
       ['position', 'INT64', 'NULLABLE', 'Index of the video in the feed'],
       ['topic', 'STRING', 'NULLABLE', ''],
-      ['loaded_at', 'TIMESTAMP', 'NULLABLE', 'Set by the nightly load'],
+      ['loaded_at', 'TIMESTAMP', 'NULLABLE', 'Set by the load into BigQuery'],
+      ['viewer_id', 'STRING', 'NULLABLE', "owner, or a random ID per visitor's browser (empty before Phase 4: the owner)"],
     ],
   },
   pipeline_runs: {
@@ -100,7 +101,7 @@ const TABLES = {
 /** Spreadsheet tabs that hold data for a given STORAGE mode. */
 function dataTabsFor_(storage) {
   // With BigQuery the spreadsheet only keeps the events landing tab (the web app writes
-  // there; a nightly batch load moves rows into BigQuery — no streaming, sandbox-safe).
+  // there; an hourly batch load moves rows into BigQuery — no streaming, sandbox-safe).
   return storage === 'bigquery' ? ['events'] : Object.keys(TABLES);
 }
 

@@ -2,6 +2,8 @@
 
 The Settings tab decides the rules, so they reach dbt as vars computed here: the same topic,
 prompt version, minimum score, age limit and language that Score and the Apps Script use.
+The feed is built for every topic in the Topics tab (var `topics`), each under its own rules,
+so anyone watching the app can switch topics without a pipeline run.
 The run is logged to pipeline_runs as step build_feed, like Phase 1's feed rebuild.
 """
 from __future__ import annotations
@@ -19,20 +21,59 @@ DBT_DIR = Path(os.environ.get("FOCUSFEED_DBT_DIR") or Path(__file__).resolve().p
 FAILED = {"error", "fail", "runtime error"}
 
 
-def dbt_vars(cfg: dict, now: datetime | None = None) -> dict:
+TOPIC_KEYS = ("TOPIC", "SEARCH_TERMS", "SCORING_GUIDANCE", "MAX_VIDEO_AGE_DAYS", "LANGUAGE_FILTER", "MIN_SCORE")
+
+
+def topic_rule(cfg: dict, now: datetime | None = None) -> dict:
     return {
         "topic": cfg["TOPIC"],
         "prompt_version": prompt_version(cfg),
         "min_score": cfg["MIN_SCORE"],
-        "max_duration_sec": SHORTS_MAX_SEC,
         "min_published": min_published(cfg, now),
         "language": cfg["LANGUAGE_FILTER"],
     }
 
 
-def dbt_args(command: list[str], cfg: dict, now: datetime | None = None, target: str = "prod") -> list[str]:
+def dbt_vars(cfg: dict, now: datetime | None = None, topics: list[dict] | None = None) -> dict:
+    """topics: one settings dict per topic to build (topic_configs); default: the Settings topic only."""
+    return {
+        **{k: v for k, v in topic_rule(cfg, now).items()},
+        "max_duration_sec": SHORTS_MAX_SEC,
+        "topics": [topic_rule(t, now) for t in (topics or [cfg])],
+    }
+
+
+def topic_configs(cfg: dict, rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """Settings for every topic in the Topics tab: the Settings tab with that topic's own phrases,
+    rules and filters. The topic in Settings comes first and always uses Settings itself (the app
+    keeps its Topics row in step). Rows that don't pass the Settings checks are skipped with a note."""
+    from .config import SETTINGS, coerce, validate
+
+    kinds = {key: (default, kind) for key, default, kind, _ in SETTINGS}
+    out, notes, seen = [cfg], [], {cfg["TOPIC"]}
+    for row in rows:
+        name = str(row.get("TOPIC") or "").strip()
+        if not name or name in seen:
+            continue
+        t = dict(cfg)
+        for k in TOPIC_KEYS:
+            default, kind = kinds[k]
+            v = row.get(k)
+            t[k] = coerce(kind, default if v is None or str(v).strip() == "" else v)
+        t["TOPIC"] = name
+        errors = validate(t, TOPIC_KEYS)
+        if errors:
+            notes.append(f'topic "{name}" skipped: {" ".join(errors)}')
+            continue
+        seen.add(name)
+        out.append(t)
+    return out, notes
+
+
+def dbt_args(command: list[str], cfg: dict, now: datetime | None = None, target: str = "prod",
+             topics: list[dict] | None = None) -> list[str]:
     return [*command, "--project-dir", str(DBT_DIR), "--profiles-dir", str(DBT_DIR), "--target", target,
-            "--vars", json.dumps(dbt_vars(cfg, now))]
+            "--vars", json.dumps(dbt_vars(cfg, now, topics))]
 
 
 def dbt_env(cfg: dict) -> dict[str, str]:
@@ -50,8 +91,10 @@ def status(r) -> str:
     return str(getattr(r.status, "value", r.status)).lower()
 
 
-def build(cfg: dict, store, runner=None, now: datetime | None = None, target: str = "prod") -> dict:
-    """dbt build (models + data tests; unit tests run in CI), then source freshness."""
+def build(cfg: dict, store, runner=None, now: datetime | None = None, target: str = "prod",
+          topics: list[dict] | None = None) -> dict:
+    """dbt build (models + data tests; unit tests run in CI), then source freshness.
+    topics: settings per topic (topic_configs); default: the Settings topic only."""
     if runner is None:
         from dbt.cli.main import dbtRunner
 
@@ -60,10 +103,10 @@ def build(cfg: dict, store, runner=None, now: datetime | None = None, target: st
     run = {"run_id": new_run_id(now), "step": "build_feed", "started_at": iso(now), "finished_at": None,
            "status": "ok", "rows_in": 0, "rows_out": 0, "quota_units": 0, "message": ""}
     out = {"run": run, "failed": [], "warned": [], "stale": [], "models": 0, "tests": 0, "mb_billed": 0.0,
-           "feed_rows": None}
+           "feed_rows": None, "topics": [t["TOPIC"] for t in (topics or [cfg])]}
     os.environ.update(dbt_env(cfg))
     try:
-        res = runner.invoke(dbt_args(["build", "--exclude-resource-type", "unit_test"], cfg, now, target))
+        res = runner.invoke(dbt_args(["build", "--exclude-resource-type", "unit_test"], cfg, now, target, topics))
         for r in results(res):
             kind = str(getattr(r.node.resource_type, "value", r.node.resource_type))
             st = status(r)
@@ -81,7 +124,7 @@ def build(cfg: dict, store, runner=None, now: datetime | None = None, target: st
             out["failed"].append(f"dbt build: {res.exception or 'failed'}")
         run["rows_in"] = out["models"]
 
-        fresh = runner.invoke(dbt_args(["source", "freshness"], cfg, now, target))
+        fresh = runner.invoke(dbt_args(["source", "freshness"], cfg, now, target, topics))
         for r in results(fresh):
             st = status(r)
             if st != "pass":
@@ -98,7 +141,8 @@ def build(cfg: dict, store, runner=None, now: datetime | None = None, target: st
     stale_errors = [s for s in out["stale"] if not s.endswith(": warn")]
     if out["failed"] or stale_errors:
         run["status"] = "error"
-    notes = [f"dbt: {out['models']} models, {out['tests']} tests, {out['mb_billed']:.1f} MB billed"]
+    notes = [f"dbt: {out['models']} models, {out['tests']} tests, {out['mb_billed']:.1f} MB billed; "
+             f"{len(out['topics'])} {'topic' if len(out['topics']) == 1 else 'topics'}"]
     notes += [f"failed {x}" for x in out["failed"]] + [f"stale {x}" for x in out["stale"]]
     notes += [f"warning {x}" for x in out["warned"]]
     run["message"] = "; ".join(notes)[:1000]
@@ -111,7 +155,9 @@ def summary(out: dict, cfg: dict) -> list[str]:
     run = out["run"]
     lines = []
     if out["feed_rows"] is not None:
-        lines.append(f"Feed built: {out['feed_rows']:,} videos in {cfg['BQ_DATASET']}.feed")
+        lines.append(f"Feed built: {out['feed_rows']:,} videos for {cfg['TOPIC']} in {cfg['BQ_DATASET']}.feed")
+    if len(out.get("topics") or []) > 1:
+        lines.append(f"Topics in the feed: {', '.join(out['topics'])}")
     lines.append(f"dbt: {out['models']} models and {out['tests']} data tests; {out['mb_billed']:.1f} MB billed by BigQuery")
     lines += [f"FAILED {x}" for x in out["failed"]]
     lines += [f"stale source {x}" for x in out["stale"]]

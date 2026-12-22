@@ -143,6 +143,31 @@ def test_feed_matches_apps_script(tmp_path, over):
     assert len({r["video_id"] for r in py}) == len(py)
 
 
+def test_feed_for_several_topics_matches_apps_script_topic_by_topic(tmp_path):
+    """Each topic in the feed equals what Feed.gs builds for that topic alone, under its own rules."""
+    toefl = settings(TOPIC="TOEFL", MIN_SCORE=8, LANGUAGE_FILTER="en")
+    ielts = settings(TOPIC="IELTS", MIN_SCORE=5, MAX_VIDEO_AGE_DAYS=500, SCORING_GUIDANCE="Band 7+ only")
+    raw, scored = fixture_rows(seed=5)
+    for s in scored:
+        s["prompt_version"] = s["prompt_version"] or rules.prompt_version(toefl if s["topic"] == "TOEFL" else ielts)
+    db = tmp_path / "multi.duckdb"
+    make_db(db, raw, scored)
+    dbt(db, "build", "--exclude-resource-type", "unit_test", vars_=build.dbt_vars(toefl, NOW, [toefl, ielts]))
+    py = query(db, "select * from main.feed")
+    for r in py:
+        r["published_at"], r["first_seen_at"] = iso(r["published_at"]), iso(r["first_seen_at"])
+    as_js = [{k: (iso(v) if isinstance(v, datetime) else v) for k, v in r.items()} for r in raw]
+    scored_js = [{k: (iso(v) if isinstance(v, datetime) else v) for k, v in s.items()} for s in scored]
+    js = []
+    for cfg in (toefl, ielts):
+        js_cfg = {k: cfg[k] for k in ("TOPIC", "MIN_SCORE", "MAX_VIDEO_AGE_DAYS", "LANGUAGE_FILTER", "EXCLUDE_ADS", "SCORING_GUIDANCE")}
+        js += gas(f"""(() => {{ const real = Date.now; Date.now = () => {int(NOW.timestamp() * 1000)};
+          try {{ return buildFeedRows_({json.dumps(js_cfg)}, {json.dumps(as_js)}, {json.dumps(scored_js)}, new Date()); }}
+          finally {{ Date.now = real; }} }})()""")
+    assert {r["topic"] for r in js} == {"TOEFL", "IELTS"}, "the fixture should put both topics in the feed"
+    assert sorted(map(feed_key, py)) == sorted(map(feed_key, js))
+
+
 def test_incremental_runs_equal_a_full_rebuild(tmp_path):
     cfg = settings()
     raw, scored = fixture_rows(seed=11)
@@ -189,7 +214,10 @@ def test_unit_and_data_tests_pass(tmp_path):
         s["prompt_version"] = s["prompt_version"] or rules.prompt_version(cfg)
     events = [{"event_id": f"e{i}", "event_at": NOW - timedelta(hours=i), "video_id": "vid00000001",
                "event_type": "watch", "topic": "TOEFL", "loaded_at": NOW} for i in range(5)]
-    events.append(dict(events[0], loaded_at=NOW + timedelta(hours=1)))  # a nightly load that ran twice
+    events.append(dict(events[0], loaded_at=NOW + timedelta(hours=1)))  # a load that ran twice
+    events += [{"event_id": f"v{i}", "event_at": NOW - timedelta(minutes=i), "video_id": "vid00000002", "event_type": t,
+                "topic": "TOEFL", "loaded_at": NOW, "viewer_id": f"v-visitor{i % 2}aaaaaaaaaaaa"}
+               for i, t in enumerate(["watch", "skip", "like"])]  # two visitors; the owner's marts ignore them
     runs = [{"run_id": "py-1", "step": "collect", "started_at": NOW, "finished_at": NOW + timedelta(seconds=40),
              "status": "ok", "rows_in": 50, "rows_out": 900, "quota_units": 5000},
             {"run_id": "20261114_x", "step": "score", "started_at": NOW, "finished_at": None, "status": "error"}]
@@ -198,12 +226,16 @@ def test_unit_and_data_tests_pass(tmp_path):
     out = dbt(db, "build", "--exclude-resource-type", "unit_test", vars_=build.dbt_vars(cfg, NOW))
     assert "ERROR=0" in out and "WARN=0" in out
     out = dbt(db, "test", "--select", "test_type:unit")
-    assert "PASS=3" in out
+    assert "PASS=5" in out
     assert [r["event_id"] for r in query(db, "select event_id from main.fct_events where event_id = 'e0'")] == ["e0"]
     viewing = query(db, "select view_date, topic, videos_shown, watched, watch_rate from main.viewing_daily")
     assert viewing == [{"view_date": NOW.date(), "topic": "TOEFL", "videos_shown": 5, "watched": 5, "watch_rate": 1.0}]
     by_score = query(db, "select topic, videos, videos_shown, watched from main.engagement_by_score")
     assert by_score == [{"topic": "TOEFL", "videos": 1, "videos_shown": 5, "watched": 5}], "the duplicate load counts once"
+    visitors = query(db, "select view_date, topic, visitors, videos_shown, watched, likes from main.visitors_daily")
+    assert visitors == [{"view_date": NOW.date(), "topic": "TOEFL", "visitors": 2, "videos_shown": 2, "watched": 1, "likes": 1}]
+    who = query(db, "select viewer_id, count(*) as n from main.fct_events group by viewer_id order by viewer_id")
+    assert who == [{"viewer_id": "owner", "n": 5}, {"viewer_id": "v-visitor0aaaaaaaaaaaa", "n": 2}, {"viewer_id": "v-visitor1aaaaaaaaaaaa", "n": 1}]
     daily = query(db, "select phase, step, runs, failed_runs from main.pipeline_daily order by phase")
     assert daily == [{"phase": "apps_script", "step": "score", "runs": 1, "failed_runs": 1},
                      {"phase": "python", "step": "collect", "runs": 1, "failed_runs": 0}]
@@ -212,8 +244,9 @@ def test_unit_and_data_tests_pass(tmp_path):
 def test_settings_reach_dbt_as_vars():
     cfg = settings(MAX_VIDEO_AGE_DAYS=730, LANGUAGE_FILTER="en", SCORING_GUIDANCE="x")
     v = build.dbt_vars(cfg, NOW)
-    assert v == {"topic": "TOEFL", "prompt_version": rules.prompt_version(cfg), "min_score": 7, "max_duration_sec": 180,
-                 "min_published": "2024-11-14T09:15:00.000Z", "language": "en"}
+    one = {"topic": "TOEFL", "prompt_version": rules.prompt_version(cfg), "min_score": 7,
+           "min_published": "2024-11-14T09:15:00.000Z", "language": "en"}
+    assert v == {**one, "max_duration_sec": 180, "topics": [one]}
     assert build.dbt_vars(settings(), NOW)["min_published"] == "1970-01-01T00:00:00.000Z"
     assert gas("SHORTS_MAX_SEC") == v["max_duration_sec"]
 

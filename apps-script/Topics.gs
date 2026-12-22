@@ -11,13 +11,16 @@
  *  Admin       every settings call needs an admin session (Admin.gs): the admin password, then a
  *              code emailed to the owner. Each change is written to the access_log tab.
  *  Visibility  each topic is public (visitors can watch it) or private (only a signed-in admin
- *              sees it). Topics start private.
+ *              sees it). Topics start private. One public topic can be featured: new visitors
+ *              start there.
+ *  Watching    the feed holds every topic (Phase 4), so each viewer picks what to watch without
+ *              a pipeline run. Settings → TOPIC is the topic the daily pipeline collects for.
  *  Suggest     Gemini turns a plain description ("SQL window functions and CTEs for interviews")
  *              into a topic, search phrases and scoring rules, which you edit before saving.
  */
 const TOPICS_TAB = 'Topics';
 const TOPIC_KEYS = ['TOPIC', 'SEARCH_TERMS', 'SCORING_GUIDANCE', 'MAX_VIDEO_AGE_DAYS', 'LANGUAGE_FILTER', 'MIN_SCORE'];
-const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at', 'visibility']);
+const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at', 'visibility', 'featured']);
 const TOPIC_LABELS = {
   TOPIC: 'Topic', SEARCH_TERMS: 'Search phrases', SCORING_GUIDANCE: 'Rules',
   MAX_VIDEO_AGE_DAYS: 'Video age', LANGUAGE_FILTER: 'Language', MIN_SCORE: 'Minimum score',
@@ -59,8 +62,11 @@ function getSettingsPage(req) {
   const cfg = readSettings_(ss);
   const sh = ensureTopicsTab_(ss, cfg).sh;
   const props = PropertiesService.getScriptProperties();
+  let feedCounts = {};
+  try { feedCounts = feedCounts_(cfg, ss); } catch (e) { feedCounts = null; } // unknown: the page offers every action
   return {
     active: cfg.TOPIC,
+    feedCounts,
     pipeline: cfg.PIPELINE,
     github: !!(props.getProperty(GITHUB_REPO_PROP) && props.getProperty(GITHUB_TOKEN_PROP)),
     aiHelp: !!props.getProperty(GEMINI_KEY_PROP),
@@ -118,7 +124,11 @@ function saveTopic(req) {
     // Only a change to the topic's rules or phrases needs the feed rebuilt (not visibility or the description).
     const rulesChanged = !original || TOPIC_KEYS.some(k => String(original[k]) !== String(t[k]));
     writeTopicRow_(sh, Object.assign({ last_used_at: '' }, original || {}, t));
-    logAccess_('admin', `${original ? 'edited' : 'added'} topic "${t.TOPIC}" (${t.visibility})`, 'ok', req.device);
+    if (t.featured) {
+      readTopics_(sh).filter(x => String(x.TOPIC).trim() !== t.TOPIC && x.featured)
+        .forEach(x => writeTopicRow_(sh, Object.assign({}, x, { featured: '' }))); // one featured topic at a time
+    }
+    logAccess_('admin', `${original ? 'edited' : 'added'} topic "${t.TOPIC}" (${t.visibility}${t.featured ? ', featured' : ''})`, 'ok', req.device);
     if (req.apply || (wasShowing && rulesChanged)) return Object.assign({ saved: t.TOPIC }, applyTopicInner_(ss, t.TOPIC, { synced: true }));
     return { saved: t.TOPIC, started: false };
   });
@@ -369,6 +379,7 @@ function topicView_(t, showing) {
     description: String(t.description || ''),
     last_used_at: String(t.last_used_at || ''),
     visibility: visibilityOf_(t),
+    featured: isFeatured_(t),
     active: String(t.TOPIC) === showing,
   };
 }
@@ -390,6 +401,64 @@ function topicIsPublic_(ss, name) {
   return !!t && visibilityOf_(t) === 'public';
 }
 
+function isFeatured_(t) {
+  return visibilityOf_(t) === 'public' && String((t && t.featured) || '').trim().toLowerCase() === 'yes';
+}
+
+/**
+ * The topics this caller may watch: every topic for the admin, the public ones for visitors.
+ * The featured topic comes first, then the order of the Topics tab.
+ */
+function watchableTopics_(ss, cfg, admin) {
+  const sh = ss.getSheetByName(TOPICS_TAB);
+  const rows = sh ? readTopics_(sh) : [];
+  return rows
+    .filter(t => admin || visibilityOf_(t) === 'public')
+    .map((t, i) => {
+      const name = String(t.TOPIC).trim();
+      const out = { TOPIC: name, featured: isFeatured_(t), i };
+      if (admin) Object.assign(out, { visibility: visibilityOf_(t), daily: name === cfg.TOPIC });
+      return out;
+    })
+    .sort((a, b) => (Number(b.featured) - Number(a.featured)) || (a.i - b.i))
+    .map(t => { delete t.i; return t; });
+}
+
+/**
+ * Which topic to show: the one asked for, if this caller may watch it; otherwise the admin gets
+ * the daily topic and a visitor the featured topic (or the first public one). Null: nothing to show.
+ */
+function watchTopic_(list, cfg, asked, admin) {
+  const want = String(asked || '').trim();
+  if (want && list.some(t => t.TOPIC === want)) return want;
+  if (admin) return cfg.TOPIC || null;
+  const first = list.find(t => t.featured) || list[0];
+  return first ? first.TOPIC : null;
+}
+
+/** Topics a viewer can pick in the app. req = { token, topic }. Open to anyone; visitors see public topics only. */
+function getWatchList(req) {
+  req = req || {};
+  const ss = getSpreadsheet_();
+  const cfg = readSettings_(ss);
+  const admin = isAdmin_(req.token);
+  const topics = watchableTopics_(ss, cfg, admin);
+  return { admin, topics, current: watchTopic_(topics, cfg, req.topic, admin) };
+}
+
+/** Videos in the feed per topic, so the settings screen knows which topics are ready to watch. */
+function feedCounts_(cfg, ss) {
+  const out = {};
+  if (cfg.STORAGE === 'bigquery') {
+    bqQuery_(cfg, `-- focusfeed: feed counts
+SELECT topic, COUNT(*) AS n FROM \`${cfg.BQ_PROJECT_ID}.${cfg.BQ_DATASET}.feed\` GROUP BY topic`, {})
+      .forEach(r => { out[r.topic] = Number(r.n); });
+  } else {
+    sheetsReadTable_(ss, 'feed').forEach(v => { out[v.topic] = (out[v.topic] || 0) + 1; });
+  }
+  return out;
+}
+
 /** Tidies a topic from the form and checks it with the same rules as the Settings tab. */
 function cleanTopic_(input) {
   input = input || {};
@@ -405,7 +474,9 @@ function cleanTopic_(input) {
     MIN_SCORE: num(input.MIN_SCORE, 7),
     description: String(input.description || '').replace(/\s+/g, ' ').trim().slice(0, 500),
     visibility: input.visibility === 'public' ? 'public' : 'private',
+    featured: '',
   };
+  if (input.featured === true || input.featured === 'yes') t.featured = t.visibility === 'public' ? 'yes' : '';
   const cfg = {};
   SETTINGS.forEach(s => { cfg[s.key] = coerceSetting_(s, s.def); });
   TOPIC_KEYS.forEach(k => { cfg[k] = coerceSetting_(settingDef_(k), t[k]); });

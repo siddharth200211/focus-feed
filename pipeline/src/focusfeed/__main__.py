@@ -109,11 +109,14 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(summary(s)))
         return 0
     if args.command == "build":
-        from .build import build, summary as build_summary
+        from .build import build, summary as build_summary, topic_configs
 
         store.ensure()
-        out = build(cfg, store)
+        topics, notes = topic_configs(cfg, sheet.table("Topics"))
+        out = build(cfg, store, topics=topics)
         print("\n".join(build_summary(out, cfg)))
+        for n in notes:
+            print("note:", n)
         return 1 if out["run"]["status"] == "error" else 0
     if args.command == "adopt":
         store.ensure()

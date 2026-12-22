@@ -153,6 +153,21 @@
     try { if (a) localStorage.setItem(ADMIN_KEY, JSON.stringify(a)); else localStorage.removeItem(ADMIN_KEY); } catch (e) { /* storage blocked */ }
   }
   function token() { return admin ? admin.token : ''; }
+
+  /* who is watching what: a random ID for this browser (no account, nothing personal) and the topic picked here */
+  function stored(key, make) {
+    try { var v = localStorage.getItem(key); if (v) return v; v = make(); if (v) localStorage.setItem(key, v); return v; } catch (e) { return make(); }
+  }
+  var viewer = stored('focusfeed_viewer', function () {
+    var a = new Uint8Array(16);
+    (window.crypto || window.msCrypto).getRandomValues(a);
+    return 'v-' + Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('').slice(0, 24);
+  });
+  var watching = stored('focusfeed_topic', function () { return ''; });
+  function setWatching(topic) {
+    watching = topic || '';
+    try { localStorage.setItem('focusfeed_topic', watching); } catch (e) { /* storage blocked */ }
+  }
   function device() { return String(navigator.userAgent || '').slice(0, 160); }
   function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
   function call(fn, arg) {
@@ -171,11 +186,12 @@
     if (state.loading || !state.more) return;
     state.loading = true;
     var gen = state.gen;
-    call('getFeedPage', { token: token(), exclude: state.videos.map(function (v) { return v.id; }), seed: state.seed, includeSeen: state.includeSeen })
+    call('getFeedPage', { token: token(), viewer: viewer, topic: watching, exclude: state.videos.map(function (v) { return v.id; }), seed: state.seed, includeSeen: state.includeSeen })
       .then(function (page) {
         if (gen !== state.gen) return; // the feed was reset (e.g. a topic switch) while this page loaded
         if (admin && !page.admin) setAdmin(null); // the session ended (expired, signed out elsewhere, new password)
         document.getElementById('topic').textContent = page.topic ? '\u00B7 ' + page.topic : '';
+        if (page.topic && page.topic !== watching) setWatching(page.topic); // asked for a topic that's gone: the default instead
         if (page.private) { state.more = false; showPrivate(); return; }
         page.videos.forEach(addCard);
         state.more = page.more;
@@ -202,7 +218,7 @@
     stage.appendChild(img);
     var meta = el('div', 'meta');
     meta.appendChild(el('div', 'title', v.title));
-    meta.appendChild(el('div', 'sub', v.channel + ' \u00B7 ' + fmt(v.seconds) + (v.boosted ? ' \u00B7 \u2665 a channel you like' : '')));
+    meta.appendChild(el('div', 'sub', v.channel + ' \u00B7 ' + fmt(v.seconds) + (v.boosted ? ' \u00B7 \u2665 a channel you like' : v.popular ? ' \u00B7 liked by other viewers' : '')));
     var why = el('div', 'why');
     why.appendChild(el('b', null, v.score + '/10'));
     why.appendChild(el('span', null, v.reason));
@@ -316,16 +332,16 @@
     btn.onclick = restart;
     statusCard([
       el('h2', null, none ? 'Nothing new yet' : 'You\u2019re all caught up'),
-      el('p', null, none ? 'New videos arrive after the daily collect and score runs.' : 'New videos arrive after tomorrow\u2019s collect and score runs.'),
+      el('p', null, 'New videos arrive the next time this topic is collected.'),
       btn,
     ]);
   }
 
   function showPrivate() {
     var btn = el('button', 'btn2', 'Admin sign-in');
-    btn.onclick = openPanel;
+    btn.onclick = function () { openPanel(); showSignIn(); };
     statusCard([
-      el('h2', null, 'This feed isn\u2019t public yet'),
+      el('h2', null, 'No public topics yet'),
       el('p', null, 'Check back soon.'),
       btn,
     ]);
@@ -433,8 +449,8 @@
   function flush() {
     if (!state.events.length) return Promise.resolve();
     var batch = state.events.splice(0, state.events.length);
-    if (!admin) return Promise.resolve(); // for now only the owner's swipes are kept (they shape the owner's feed)
-    return call('logEvents', { token: token(), events: batch }).catch(function () { state.events = batch.concat(state.events).slice(-200); });
+    return call('logEvents', { token: token(), viewer: viewer, topic: watching, events: batch })
+      .catch(function () { state.events = batch.concat(state.events).slice(-200); });
   }
   setInterval(flush, 15000);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flush(); });
@@ -469,7 +485,7 @@
     if (state.player && state.player.pauseVideo) { try { state.player.pauseVideo(); } catch (e) {} }
     if (ui.run) showProgress();
     else if (admin) loadList();
-    else showSignIn();
+    else showWatchList();
   }
   function closePanel() {
     panel.hidden = true;
@@ -524,6 +540,38 @@
     return b;
   }
 
+  /* what visitors see behind the gear: the public topics, to watch any of them */
+  function showWatchList(problem) {
+    view('loading', 'Topics', null, [el('div', 'spinner center')]);
+    call('getWatchList', { token: token(), topic: watching }).then(function (list) {
+      if (list.admin) return loadList();
+      var nodes = [box('err', problem)];
+      if (!list.topics.length) nodes.push(el('p', 'note', 'No public topics yet. Check back soon.'));
+      list.topics.forEach(function (t) {
+        var c = el('div', 'tcard' + (t.TOPIC === list.current ? ' now' : ''));
+        var h = el('h3', null, t.TOPIC);
+        if (t.featured) h.appendChild(el('span', 'tag pub', 'Featured'));
+        c.appendChild(h);
+        var row = el('div', 'row');
+        if (t.TOPIC === list.current) row.appendChild(el('span', 'facts', 'Watching now'));
+        else row.appendChild(btn('Watch', 'small', function () { watchTopic(t.TOPIC); }));
+        c.appendChild(row);
+        nodes.push(c);
+      });
+      nodes.push(el('p', 'note', 'Each topic is a feed of YouTube Shorts that Gemini scored for how well they teach it. Your likes shape your feed.'));
+      nodes.push(btn('Admin sign-in', 'btn2', function () { showSignIn(); }));
+      view('watch', 'Topics', null, nodes);
+    }).catch(function (e) { view('watch', 'Topics', null, [box('err', msg(e)), btn('Try again', null, function () { showWatchList(); })]); });
+  }
+
+  /* switch what this browser watches: no pipeline run, the feed already holds every topic */
+  function watchTopic(topic) {
+    leaveFeed(); // log what was watched under the old topic first
+    setWatching(topic);
+    closePanel();
+    reloadFeed();
+  }
+
   /* admin sign-in, step 1: the password */
   function showSignIn(problem) {
     var input = el('input');
@@ -545,7 +593,7 @@
         .then(function (res) { showCode(res); })
         .catch(function (e2) { go.disabled = false; go.textContent = 'Continue'; say(err, msg(e2)); });
     };
-    view('signin', 'Admin sign-in', null, [form]);
+    view('signin', 'Admin sign-in', function () { showWatchList(); }, [form]);
     setTimeout(function () { input.focus(); }, 60);
   }
 
@@ -619,37 +667,46 @@
     if (page.pipeline === 'github' && !page.github) {
       nodes.push(el('p', 'note', 'GitHub isn’t connected, so a switch shows up after the next daily run. To switch right away, in the sheet: FocusFeed → Connect GitHub…'));
     }
-    var now = page.topics.filter(function (t) { return t.active; })[0];
-    var saved = page.topics.filter(function (t) { return !t.active; });
+    var current = watching || page.active;
+    var now = page.topics.filter(function (t) { return t.TOPIC === current; })[0];
+    var saved = page.topics.filter(function (t) { return t !== now; });
     if (now) {
-      nodes.push(el('div', 'sec', 'Showing now'));
-      nodes.push(topicCard(now));
+      nodes.push(el('div', 'sec', 'Watching now'));
+      nodes.push(topicCard(now, true));
     }
-    nodes.push(el('div', 'sec', 'Saved topics'));
+    nodes.push(el('div', 'sec', 'Topics'));
     if (!saved.length) nodes.push(el('p', 'note', 'Nothing saved yet. Add a topic, then switch between them here.'));
-    saved.forEach(function (t) { nodes.push(topicCard(t)); });
+    saved.forEach(function (t) { nodes.push(topicCard(t, false)); });
     nodes.push(btn('+ Add a topic', null, function () { showEdit(null); }));
-    nodes.push(el('p', 'note', 'Public topics are the ones visitors can watch. Private ones only show up for you, signed in.'));
+    nodes.push(el('p', 'note', 'Public topics are the ones visitors can watch; the featured one is where new visitors start. ' +
+      'Private ones only show up for you, signed in. The daily topic is the one the pipeline collects new videos for every day.'));
     nodes.push(btn('Sign out of admin', 'btn2', signOut));
     view('list', 'Topics', null, nodes);
   }
 
-  function topicCard(t) {
-    var c = el('div', 'tcard' + (t.active ? ' now' : ''));
+  function topicCard(t, isWatching) {
+    var c = el('div', 'tcard' + (isWatching ? ' now' : ''));
     var h = el('h3', null, t.TOPIC);
     h.appendChild(el('span', 'tag' + (t.visibility === 'public' ? ' pub' : ''), t.visibility === 'public' ? 'Public' : 'Private'));
+    if (t.featured) h.appendChild(el('span', 'tag pub', 'Featured'));
+    if (t.active) h.appendChild(el('span', 'tag', 'Daily'));
     c.appendChild(h);
+    var counts = ui.page.feedCounts;
+    var videos = counts ? counts[t.TOPIC] || 0 : null; // null: unknown, offer everything
     var when = t.active ? '' : ago(t.last_used_at);
-    c.appendChild(el('div', 'facts', summary(t) + (when ? ' · ' + when : '')));
+    c.appendChild(el('div', 'facts', summary(t) + (videos !== null ? ' · ' + videos + ' video' + (videos === 1 ? '' : 's') + ' in the feed' : '') + (when ? ' · ' + when : '')));
     var row = el('div', 'row');
+    if (!isWatching && videos !== 0) row.appendChild(btn('Watch', 'small', function () { watchTopic(t.TOPIC); }));
     if (t.active) {
-      row.appendChild(btn('Edit', 'small btn2', function () { showEdit(t); }));
       row.appendChild(twoTap(btn('Get new videos now', 'small btn2'), 'Tap again: uses about half of today’s YouTube searches',
-        function () { startRun('collectNow', {}, 'New videos for ' + t.TOPIC, false); }));
+        function () { startRun('collectNow', {}, 'New videos for ' + t.TOPIC, true); }));
+    } else if (videos === 0) {
+      row.appendChild(btn('Set up this feed', 'small', function () { startRun('applyTopic', { topic: t.TOPIC }, 'Setting up ' + t.TOPIC, true); }));
     } else {
-      row.appendChild(btn('Show this feed', 'small', function () { startRun('applyTopic', { topic: t.TOPIC }, 'Switching to ' + t.TOPIC, true); }));
-      row.appendChild(btn('Edit', 'small btn2', function () { showEdit(t); }));
+      row.appendChild(twoTap(btn('Collect daily', 'small btn2'), 'Tap again: the daily pipeline switches to this topic',
+        function () { startRun('applyTopic', { topic: t.TOPIC }, 'Collecting ' + t.TOPIC + ' daily', true); }));
     }
+    row.appendChild(btn('Edit', 'small btn2', function () { showEdit(t); }));
     c.appendChild(row);
     return c;
   }
@@ -682,8 +739,12 @@
       MIN_SCORE: input('number', t.MIN_SCORE, { min: 0, max: 10, step: 1, inputmode: 'numeric' }),
       LANGUAGE_FILTER: el('select'),
       visibility: input('checkbox', ''),
+      featured: input('checkbox', ''),
     };
     f.visibility.checked = t.visibility === 'public';
+    f.featured.checked = !!t.featured;
+    f.featured.disabled = !f.visibility.checked;
+    f.visibility.onchange = function () { f.featured.disabled = !f.visibility.checked; if (!f.visibility.checked) f.featured.checked = false; };
     f.LANGUAGE_FILTER.appendChild(new Option('Any language', ''));
     Object.keys(ui.page.languages).forEach(function (code) { f.LANGUAGE_FILTER.appendChild(new Option(ui.page.languages[code], code)); });
     f.LANGUAGE_FILTER.value = t.LANGUAGE_FILTER;
@@ -725,7 +786,13 @@
     pubText.appendChild(el('small', null, 'Anyone with the app’s link. Leave it off for topics you keep to yourself.'));
     pub.appendChild(pubText);
     nodes.push(pub);
-    if (t.active) nodes.push(el('p', 'note', 'This is the feed you’re watching: if you change the rules, the filters or the search phrases, saving rebuilds it. New rules mean Gemini scores the videos again; new search phrases are used from the next run.'));
+    var feat = el('label', 'check');
+    feat.appendChild(f.featured);
+    var featText = el('span', null, 'Feature it: new visitors start here');
+    featText.appendChild(el('small', null, 'Only one topic is featured; featuring this one un-features the other.'));
+    feat.appendChild(featText);
+    nodes.push(feat);
+    if (t.active) nodes.push(el('p', 'note', 'This is the daily topic: if you change the rules, the filters or the search phrases, saving rebuilds the feed. New rules mean Gemini scores the videos again; new search phrases are used from the next run.'));
     nodes.push(err);
 
     var row = el('div', 'row');
@@ -735,28 +802,29 @@
       Object.keys(f).forEach(function (k) { out[k] = f[k].value; });
       out.SEARCH_TERMS = f.SEARCH_TERMS.value.split('\n');
       out.visibility = f.visibility.checked ? 'public' : 'private';
+      out.featured = f.visibility.checked && f.featured.checked;
       return out;
     }
     function save(apply) {
       var topic = read();
-      var switching = apply || t.active;
+      var switching = apply || (t.active && watching === t.TOPIC); // a run for the feed on screen reloads it
       buttons.forEach(function (b) { b.disabled = true; });
       say(err, '');
       var send = function () { return guarded('saveTopic', { topic: topic, original: isNew ? '' : t.TOPIC, apply: !!apply }); };
       var p = switching ? leaveFeed().then(send) : send();
       p.then(function (res) {
-        if (res.since) return beginRun(res, (isNew ? 'Setting up ' : t.active ? 'Updating ' : 'Switching to ') + res.topic, switching);
-        return loadList(t.active ? 'Saved “' + res.saved + '”. The feed stays as it is.' : 'Saved “' + res.saved + '”. Tap “Show this feed” when you want it.');
+        if (res.since) return beginRun(res, (apply ? 'Setting up ' : 'Updating ') + res.topic, switching);
+        return loadList(isNew ? 'Saved “' + res.saved + '”. Tap “Set up this feed” when you want it.' : 'Saved “' + res.saved + '”.');
       }).catch(function (e) {
         buttons.forEach(function (b) { b.disabled = false; });
         if (!e.handled) say(err, msg(e));
       });
     }
-    if (t.active) {
-      buttons.push(btn('Save', null, function () { save(false); }));
-    } else {
-      buttons.push(btn('Save and show this feed', null, function () { save(true); }));
+    if (isNew) {
+      buttons.push(btn('Save and set it up', null, function () { save(true); }));
       buttons.push(btn('Save for later', 'btn2', function () { save(false); }));
+    } else {
+      buttons.push(btn('Save', null, function () { save(false); }));
     }
     if (!isNew && !t.active) {
       buttons.push(twoTap(btn('Delete', 'danger'), 'Tap again to delete', function () {
@@ -792,7 +860,7 @@
     ui.run = { title: title, topic: res.topic, since: res.since, mode: res.mode, command: res.command,
       started: res.started, message: res.message || '', state: res.started ? 'queued' : 'waiting', step: null, url: null,
       at: Date.now(), polls: 0, misses: 0, timer: null };
-    if (switching) reloadFeed(); // behind the panel: the new topic's feed, or "getting it ready"
+    if (switching) { setWatching(res.topic); reloadFeed(); } // behind the panel: the new topic's feed, or "getting it ready"
     if (ui.run.started) poll(ui.run);
     showProgress();
   }

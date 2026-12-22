@@ -1,6 +1,8 @@
--- Web app events, one row per event_id. A re-run nightly load can land an event twice; the copy
--- loaded last wins.
-select event_id, event_at, session_id, video_id, event_type, watch_ms, position, topic, loaded_at
+-- Web app events, one row per event_id. A re-run load can land an event twice; the copy loaded
+-- last wins. viewer_id: "owner" (or empty, for rows from before Phase 4) for the admin, otherwise a
+-- random ID per visitor's browser.
+select event_id, event_at, session_id, video_id, event_type, watch_ms, position, topic, loaded_at,
+       coalesce(nullif(viewer_id, ''), 'owner') as viewer_id
 from (
     select
         *,

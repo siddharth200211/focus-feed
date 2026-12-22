@@ -21,27 +21,34 @@ models:
         description: Collection the title, duration and other details come from (the newest).
 
   - name: fct_events
-    description: Every web app event once (watch, skip, like, ...), with the video's channel.
+    description: Every web app event once (watch, skip, like, ...), with the video's channel and who it came from.
     columns:
       - name: event_id
         data_tests: [unique, not_null]
+      - name: viewer_id
+        description: owner, or a random ID per visitor's browser.
+        data_tests: [not_null]
 
   - name: feed
     description: >
-      Videos ready to show: latest score >= MIN_SCORE and embeddable. Rebuilt in full from
-      scored_videos + raw_videos.
+      Videos ready to show, for every topic in the Topics tab: latest score >= that topic's
+      minimum and embeddable. Rebuilt in full from scored_videos + raw_videos.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [topic, video_id]
     columns:
       - name: video_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: topic
         data_tests: [not_null]
       - name: score
-        description: Latest Gemini score (0-10) under the current scoring rules.
+        description: Latest Gemini score (0-10) under the topic's current scoring rules, at least the topic's minimum.
         data_tests:
           - not_null
           - in_range:
               arguments:
-                min_value: "{{ var('min_score') }}"
+                min_value: 0
                 max_value: 10
       - name: duration_sec
         data_tests:
@@ -76,6 +83,15 @@ models:
           - in_range:
               arguments: {min_value: 0, max_value: 1}
 
+  - name: visitors_daily
+    description: >
+      Visitors (anyone with the link, not the owner) per day (UTC) and topic: distinct visitors
+      (browsers), sessions, videos shown and watched, net likes and dislikes, watch minutes.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [view_date, topic]
+
   - name: engagement_by_score
     description: >
       Watch rate, likes and dislikes per Gemini score and topic: does a higher score mean a video
@@ -104,14 +120,15 @@ unit_tests:
     given:
       - input: ref('fct_events')
         rows:
-          - {event_at: "2026-12-01 10:00:00", topic: SQL, session_id: s1, video_id: a, event_type: watch, watch_ms: 30000}
-          - {event_at: "2026-12-01 10:01:00", topic: SQL, session_id: s1, video_id: b, event_type: skip, watch_ms: 800}
-          - {event_at: "2026-12-01 10:02:00", topic: SQL, session_id: s1, video_id: c, event_type: watch, watch_ms: 90000}
-          - {event_at: "2026-12-01 10:02:30", topic: SQL, session_id: s1, video_id: c, event_type: like, watch_ms: 2000}
-          - {event_at: "2026-12-01 10:03:00", topic: SQL, session_id: s2, video_id: d, event_type: error, watch_ms: 0}
-          - {event_at: "2026-12-01 10:03:30", topic: SQL, session_id: s2, video_id: b, event_type: dislike, watch_ms: 0}
-          - {event_at: "2026-12-01 10:03:40", topic: SQL, session_id: s2, video_id: b, event_type: undislike, watch_ms: 0}
-          - {event_at: "2026-12-02 23:59:00", topic: TOEFL, session_id: s3, video_id: e, event_type: skip, watch_ms: 1000}
+          - {event_at: "2026-12-01 10:00:00", topic: SQL, session_id: s1, video_id: a, is_owner: true, event_type: watch, watch_ms: 30000}
+          - {event_at: "2026-12-01 10:01:00", topic: SQL, session_id: s1, video_id: b, is_owner: true, event_type: skip, watch_ms: 800}
+          - {event_at: "2026-12-01 10:02:00", topic: SQL, session_id: s1, video_id: c, is_owner: true, event_type: watch, watch_ms: 90000}
+          - {event_at: "2026-12-01 10:02:30", topic: SQL, session_id: s1, video_id: c, is_owner: true, event_type: like, watch_ms: 2000}
+          - {event_at: "2026-12-01 10:03:00", topic: SQL, session_id: s2, video_id: d, is_owner: true, event_type: error, watch_ms: 0}
+          - {event_at: "2026-12-01 10:03:30", topic: SQL, session_id: s2, video_id: b, is_owner: true, event_type: dislike, watch_ms: 0}
+          - {event_at: "2026-12-01 10:03:40", topic: SQL, session_id: s2, video_id: b, is_owner: true, event_type: undislike, watch_ms: 0}
+          - {event_at: "2026-12-02 23:59:00", topic: TOEFL, session_id: s3, video_id: e, is_owner: true, event_type: skip, watch_ms: 1000}
+          - {event_at: "2026-12-01 11:00:00", topic: SQL, session_id: v1, video_id: a, is_owner: false, event_type: watch, watch_ms: 50000}
     expect:
       rows:
         - {view_date: "2026-12-01", topic: SQL, sessions: 2, videos_shown: 4, watched: 2, skipped: 1, likes: 1, dislikes: 0, watch_minutes: 2.0, watch_rate: 0.5, avg_watch_sec: 60.0}
@@ -140,18 +157,69 @@ unit_tests:
           - {topic: TOEFL, video_id: unscored___, title: Not scored yet, duration_sec: 30, embeddable: true, published_at: "2026-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
       - input: ref('int_latest_scores')
         rows:
-          - {video_id: ok_video___, score: 9, reason: clear tip}
-          - {video_id: low_score__, score: 6, reason: thin}
-          - {video_id: too_long___, score: 9, reason: x}
-          - {video_id: no_embed___, score: 9, reason: x}
-          - {video_id: too_old____, score: 9, reason: x}
-          - {video_id: hindi______, score: 9, reason: x}
-          - {video_id: no_lang____, score: 7, reason: borderline}
-          - {video_id: other_topic, score: 9, reason: x}
+          - {topic: TOEFL, video_id: ok_video___, score: 9, reason: clear tip}
+          - {topic: TOEFL, video_id: low_score__, score: 6, reason: thin}
+          - {topic: TOEFL, video_id: too_long___, score: 9, reason: x}
+          - {topic: TOEFL, video_id: no_embed___, score: 9, reason: x}
+          - {topic: TOEFL, video_id: too_old____, score: 9, reason: x}
+          - {topic: TOEFL, video_id: hindi______, score: 9, reason: x}
+          - {topic: TOEFL, video_id: no_lang____, score: 7, reason: borderline}
+          - {topic: IELTS, video_id: other_topic, score: 9, reason: x}
     expect:
       rows:
         - {video_id: ok_video___, topic: TOEFL, title: Good, score: 9, reason: clear tip}
         - {video_id: no_lang____, topic: TOEFL, title: Unknown language, score: 7, reason: borderline}
+
+  - name: feed_uses_each_topics_own_rules
+    description: >
+      With several topics (var topics, one per row of the Topics tab), each topic's videos are
+      filtered by that topic's own minimum score, age limit and language.
+    model: feed
+    overrides:
+      vars:
+        max_duration_sec: 180
+        topics:
+          - {topic: TOEFL, prompt_version: v1, min_score: 8, min_published: "1970-01-01T00:00:00.000Z", language: ""}
+          - {topic: SQL, prompt_version: v1, min_score: 5, min_published: "2025-01-01T00:00:00.000Z", language: en}
+    given:
+      - input: ref('dim_videos')
+        rows:
+          - {topic: TOEFL, video_id: toefl_9____, title: T9, duration_sec: 45, embeddable: true, published_at: "2020-01-05 00:00:00", language: hi, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: TOEFL, video_id: toefl_6____, title: T6, duration_sec: 45, embeddable: true, published_at: "2026-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: SQL, video_id: sql_6______, title: S6, duration_sec: 45, embeddable: true, published_at: "2026-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: SQL, video_id: sql_old____, title: Old, duration_sec: 45, embeddable: true, published_at: "2024-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: SQL, video_id: sql_hindi__, title: Hindi, duration_sec: 45, embeddable: true, published_at: "2026-01-05 00:00:00", language: hi, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: SQL, video_id: toefl_9____, title: Same video in SQL, duration_sec: 45, embeddable: true, published_at: "2026-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
+          - {topic: GRE, video_id: not_a_topic, title: Not in the list, duration_sec: 45, embeddable: true, published_at: "2026-01-05 00:00:00", language: en, first_seen_at: "2026-11-01 08:00:00"}
+      - input: ref('int_latest_scores')
+        rows:
+          - {topic: TOEFL, video_id: toefl_9____, score: 9, reason: a}
+          - {topic: TOEFL, video_id: toefl_6____, score: 6, reason: b}
+          - {topic: SQL, video_id: sql_6______, score: 6, reason: c}
+          - {topic: SQL, video_id: sql_old____, score: 9, reason: d}
+          - {topic: SQL, video_id: sql_hindi__, score: 9, reason: e}
+          - {topic: SQL, video_id: toefl_9____, score: 7, reason: f}
+          - {topic: GRE, video_id: not_a_topic, score: 10, reason: g}
+    expect:
+      rows:
+        - {video_id: toefl_9____, topic: TOEFL, score: 9}
+        - {video_id: sql_6______, topic: SQL, score: 6}
+        - {video_id: toefl_9____, topic: SQL, score: 7}
+
+  - name: visitors_daily_counts_browsers_not_the_owner
+    description: Only visitors' events count; a visitor is one viewer_id, however many sessions.
+    model: visitors_daily
+    given:
+      - input: ref('fct_events')
+        rows:
+          - {event_at: "2026-12-01 10:00:00", topic: SQL, viewer_id: v-1, is_owner: false, session_id: s1, video_id: a, event_type: watch, watch_ms: 60000}
+          - {event_at: "2026-12-01 12:00:00", topic: SQL, viewer_id: v-1, is_owner: false, session_id: s2, video_id: b, event_type: skip, watch_ms: 500}
+          - {event_at: "2026-12-01 12:00:05", topic: SQL, viewer_id: v-1, is_owner: false, session_id: s2, video_id: b, event_type: like, watch_ms: 0}
+          - {event_at: "2026-12-01 13:00:00", topic: SQL, viewer_id: v-2, is_owner: false, session_id: s3, video_id: a, event_type: watch, watch_ms: 30000}
+          - {event_at: "2026-12-01 13:00:00", topic: SQL, viewer_id: owner, is_owner: true, session_id: s4, video_id: a, event_type: watch, watch_ms: 99000}
+    expect:
+      rows:
+        - {view_date: "2026-12-01", topic: SQL, visitors: 2, sessions: 3, videos_shown: 3, watched: 2, likes: 1, dislikes: 0, watch_minutes: 1.5, watch_rate: 0.667}
 
   - name: dim_videos_merges_new_collections
     description: >

@@ -188,6 +188,15 @@ def _event_time(v) -> float:
         return 0.0
 
 
+OWNER = "owner"
+
+
+def owner_events(events: list[dict]) -> list[dict]:
+    """The owner's events only (viewer_id "owner", or empty on rows from before Phase 4).
+    Visitors' swipes shape their own feeds and the ranking, never Gemini's taste examples."""
+    return [e for e in events if str(e.get("viewer_id") or OWNER) == OWNER]
+
+
 def viewer_marks(events: list[dict]) -> tuple[list[str], list[str]]:
     """Videos currently liked / disliked, newest mark first (viewerSignals_ in Learn.gs)."""
     like: dict[str, bool] = {}
@@ -209,8 +218,8 @@ def viewer_marks(events: list[dict]) -> tuple[list[str], list[str]]:
 
 
 def taste_profile(events: list[dict], lookup) -> dict | None:
-    """The newest liked and disliked videos (title + channel) for the prompt. lookup(ids) → {id: row}."""
-    liked, disliked = viewer_marks(events)
+    """The owner's newest liked and disliked videos (title + channel) for the prompt. lookup(ids) → {id: row}."""
+    liked, disliked = viewer_marks(owner_events(events))
     if not liked and not disliked:
         return None
     by_id = lookup(liked + disliked)

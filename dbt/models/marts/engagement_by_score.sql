@@ -1,5 +1,6 @@
 {{ config(materialized='table') }}
--- Does Gemini's score predict what you actually watch? Watch rate and likes per score and topic.
+-- Does Gemini's score predict what you actually watch? Watch rate and likes per score and topic,
+-- from the owner's events only.
 -- Each video counts with its newest score for that topic (any prompt version).
 
 with latest_scores as (
@@ -29,6 +30,7 @@ by_score as (
     from {{ ref('fct_events') }} as e
     join latest_scores as s
         on s.topic = e.topic and s.video_id = e.video_id
+    where e.is_owner
     group by e.topic, s.score
 )
 
