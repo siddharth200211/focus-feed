@@ -169,13 +169,13 @@ function getFeedPage(req) {
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const admin = isAdmin_(req.token);
-  const topic = watchTopic_(watchableTopics_(ss, cfg, admin), cfg, req.topic, admin);
+  const viewer = admin ? OWNER : cleanViewer_(req.viewer);
+  const topic = watchTopic_(watchableTopics_(ss, cfg, admin, admin ? null : viewer), cfg, req.topic, admin);
   if (!topic) return { topic: null, private: true, admin, more: false, videos: [] };
   const limit = Math.max(10, Math.min(200, cfg.FEED_PAGE_SIZE || 50));
   const seed = String(req.seed || 'seed').replace(/[^A-Za-z0-9]/g, '').slice(0, 24) || 'seed';
   const events = sheetsReadTable_(ss, 'events');
   const owner = viewerSignals_(events, OWNER);
-  const viewer = admin ? OWNER : cleanViewer_(req.viewer);
   const mine = admin ? owner : viewer ? viewerSignals_(events, viewer) : noSignals_();
   const all = feedRows_(cfg, ss, topic);
   const affinity = channelAffinity_(all, mine); // step 5: channels you like rank higher
@@ -232,7 +232,7 @@ function logEvents(req) {
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const asked = String(req.topic || '').trim();
-  const topic = watchableTopics_(ss, cfg, admin).some(t => t.TOPIC === asked) ? asked : (admin ? cfg.TOPIC : null);
+  const topic = watchableTopics_(ss, cfg, admin, admin ? null : viewer).some(t => t.TOPIC === asked) ? asked : (admin ? cfg.TOPIC : null);
   if (!topic) return 0;
   ensureEventsTab_(ss);
   const now = Date.now();

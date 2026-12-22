@@ -16,6 +16,7 @@ SETTINGS: list[tuple[str, object, str, dict]] = [
     ("SEARCH_TERMS", "", "list", {}),
     ("SEARCH_LANGUAGE", "en", "string", {"pattern": r"^[a-z]{2}(-[A-Za-z]{2,4})?$"}),
     ("SEARCHES_PER_DAY", 50, "int", {"min": 1, "max": 90}),
+    ("SETUP_SEARCHES", 30, "int", {"min": 1, "max": 90}),
     ("COLLECT_HOUR", 14, "int", {"min": 0, "max": 23}),
     ("MIN_SCORE", 7, "int", {"min": 0, "max": 10}),
     ("MAX_VIDEO_AGE_DAYS", 0, "int", {"min": 0, "max": 3650}),

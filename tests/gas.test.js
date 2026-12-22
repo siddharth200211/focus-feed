@@ -154,6 +154,10 @@ function fakeBigQuery({ sandbox = true, projects = ['my-project'] } = {}) {
           return { jobComplete: true, jobReference: { projectId: p, jobId: 'runs', location: 'US' }, schema: { fields: f.map(([name, type]) => ({ name, type })) },
             rows: rows.length ? rows.map(r => ({ f: f.map(([n, ty]) => ({ v: r[n] === null || r[n] === undefined ? null : ty === 'TIMESTAMP' ? String(Date.parse(r[n]) / 1000) : String(r[n]) })) })) : undefined };
         }
+        if (/^-- focusfeed: youtube units today\n/.test(req.query)) {
+          assert.match(req.query, /DATE\(started_at, 'America\/Los_Angeles'\) = CURRENT_DATE\('America\/Los_Angeles'\)/);
+          return { jobComplete: true, jobReference: { projectId: p, jobId: 'units', location: 'US' }, schema: { fields: [{ name: 'units', type: 'INTEGER' }] }, rows: [{ f: [{ v: String(store.unitsToday || 0) }] }] };
+        }
         if (/^-- focusfeed: feed counts\n/.test(req.query)) {
           assert.deepEqual(Object.keys(prm), []);
           const n = {};
@@ -344,7 +348,7 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
       getService: () => ({ getUrl: () => webAppUrl.value }),
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger: t => triggers.splice(triggers.indexOf(t), 1),
-      newTrigger: fn => { const uid = String(1e9 + triggers.length + Math.floor(Math.random() * 1e6)); const t = { fn, uid, getHandlerFunction: () => fn, getUniqueId: () => uid }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), everyHours: n => (t.everyHours = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
+      newTrigger: fn => { const uid = String(1e9 + triggers.length + Math.floor(Math.random() * 1e6)); const t = { fn, uid, getHandlerFunction: () => fn, getUniqueId: () => uid }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), everyHours: n => (t.everyHours = n, b), everyMinutes: n => (t.everyMinutes = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
     },
     HtmlService: {
       createHtmlOutputFromFile: name => { const o = { name, meta: {}, setTitle: t => (o.title = t, o), setFaviconUrl: u => (o.favicon = u, o), addMetaTag: (k, v) => { assert.ok(ALLOWED_META.includes(k), `Apps Script rejects meta tag ${k}`); o.meta[k] = v; return o; }, getContent: () => fs.readFileSync(path.join(DIR, name + '.html'), 'utf8') }; return o; },
@@ -1759,10 +1763,14 @@ function fakeGitHub(gh, url, opts) {
     const body = JSON.parse(opts.payload);
     gh.dispatches.push(body);
     const id = 5000 + gh.runs.length;
-    gh.runs.push({ id, created_at: new Date().toISOString(), status: 'queued', conclusion: null, html_url: `https://github.com/${m[1]}/actions/runs/${id}` });
+    gh.runs.push({ id, created_at: new Date().toISOString(), status: 'queued', conclusion: null, html_url: `https://github.com/${m[1]}/actions/runs/${id}`,
+      display_title: body.inputs.request_id ? `Request ${body.inputs.request_id}` : 'Pipeline' });
     return { code: 204, body: '' };
   }
   if (/^\/repos\/[\w.-]+\/[\w.-]+\/actions\/workflows\/pipeline\.yml$/.test(p)) return { code: 200, body: '{"id":1,"name":"Pipeline"}' };
+  if (/^\/repos\/[\w.-]+\/[\w.-]+\/actions\/workflows\/pipeline\.yml\/runs\?event=schedule/.test(p)) {
+    return { code: 200, body: JSON.stringify({ total_count: (gh.scheduleRuns || []).length, workflow_runs: (gh.scheduleRuns || []).slice().reverse() }) };
+  }
   if (/^\/repos\/[\w.-]+\/[\w.-]+\/actions\/workflows\/pipeline\.yml\/runs\?event=workflow_dispatch/.test(p)) {
     return { code: 200, body: JSON.stringify({ total_count: gh.runs.length, workflow_runs: gh.runs.slice().reverse() }) };
   }
@@ -2091,7 +2099,7 @@ test('web app: the settings panel only calls functions that need an admin sessio
   assert.match(html, /id="gear"/);
   assert.match(html, /id="panel" role="dialog" aria-modal="true"/);
   const calls = [...html.matchAll(/(?:guarded|startRun)\('(\w+)'/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(calls)].sort(), ['applyTopic', 'collectNow', 'deleteTopic', 'getRunStatus', 'getSettingsPage', 'saveTopic', 'suggestTopic']);
+  assert.deepEqual([...new Set(calls)].sort(), ['applyTopic', 'collectNow', 'deleteTopic', 'getQueue', 'getRunStatus', 'getSettingsPage', 'queueAction', 'saveTopic', 'suggestTopic']);
   const fake = 'f'.repeat(64);
   calls.forEach(fn => {
     [undefined, fake, 'not a token'].forEach(token => {
@@ -2100,7 +2108,7 @@ test('web app: the settings panel only calls functions that need an admin sessio
   });
   // everything else the page calls is open by design, and changes nothing
   const plain = [...html.matchAll(/\bcall\('(\w+)'/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(plain)].sort(), ['adminSignIn', 'adminSignOut', 'adminVerifyCode', 'getFeedPage', 'getWatchList', 'logEvents']);
+  assert.deepEqual([...new Set(plain)].sort(), ['adminSignIn', 'adminSignOut', 'adminVerifyCode', 'confirmRequest', 'getFeedPage', 'getWatchList', 'logEvents', 'requestTopic']);
   assert.equal(env.gh.dispatches.length, 0);
   assert.equal(env.topicsTab().rows().length, 1);
 });
@@ -2155,7 +2163,7 @@ test('web app: pipeline jobs and emails refuse a web call, but run for the menu,
   const snapshot = () => JSON.stringify([env.bq.calls.length, env.triggers.map(t => t.fn), env.mails.length, env.yt.searches.length]);
   const before = snapshot();
   ['runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'continueScore', 'continueBuildFeed',
-    'topicCollect', 'topicScore', 'topicBuild', 'checkPipelineHealth', 'sendExpiryReminder'].forEach(fn => {
+    'topicCollect', 'topicScore', 'topicBuild', 'checkPipelineHealth', 'sendExpiryReminder', 'dispatchRequests'].forEach(fn => {
     assert.deepEqual(env.run(`${fn}()`), { refused: true }, fn);
     assert.deepEqual(env.run(`${fn}({ triggerUid: '1000000123' })`), { refused: true }, fn + ' with a made-up trigger ID');
   });
@@ -2207,7 +2215,7 @@ function viewersEnv() {
 test('viewers: visitors pick any public topic; the featured one comes first; private topics never show', () => {
   const env = viewersEnv();
   const list = env.run('getWatchList({})');
-  assert.deepEqual(list, { admin: false, current: 'SQL window functions', topics: [{ TOPIC: 'SQL window functions', featured: true }, { TOPIC: 'TOEFL', featured: false }] });
+  assert.deepEqual(list, { admin: false, current: 'SQL window functions', requests: true, mine: [], topics: [{ TOPIC: 'SQL window functions', featured: true }, { TOPIC: 'TOEFL', featured: false }] });
   assert.equal(env.page({ viewer: VISITOR_A }).topic, 'SQL window functions', 'new visitors start on the featured topic');
   const toefl = env.page({ viewer: VISITOR_A, topic: 'TOEFL' });
   assert.equal(toefl.topic, 'TOEFL');
@@ -2310,6 +2318,187 @@ test('viewers: the settings screen knows how many videos each topic has in the f
   assert.ok(page.feedCounts.TOEFL > 0);
   env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { TOPIC: 'Brand new' }) });
   assert.equal(env.call('getSettingsPage').feedCounts['Brand new'], undefined, 'not set up yet');
+});
+
+/* ---------- Phase 4d: visitors ask for topics; a queue spends the YouTube quota ---------- */
+
+const PQ = { topic: 'Power Query in Excel', search_terms: ['Power Query tutorial', 'Power Query merge tables'], guidance: 'Excel Power Query only.',
+  max_video_age_days: 365, language: 'en', allowed: true, why: '' };
+
+function requestsEnv(answer = PQ) {
+  const env = topicsEnv({ suggestion: answer });
+  env.webAppUrl.value = 'https://script.google.com/macros/s/APP/exec';
+  env.mails.length = 0;
+  env.ask = req => env.run(`requestTopic(${JSON.stringify(Object.assign({ viewer: VISITOR_A, email: 'Ann@Example.com', description: 'power query in excel for messy data', device: 'Ann phone' }, req))})`);
+  env.code = () => env.mails.at(-1).subject.match(/(\d{6})$/)[1];
+  env.confirm = (res, req) => env.run(`confirmRequest(${JSON.stringify(Object.assign({ viewer: VISITOR_A, challenge: res.challenge, code: res.needsCode ? env.code() : '' }, req))})`);
+  env.requests = () => env.run('readRequests_(getSpreadsheet_())');
+  env.lastRun = () => env.gh.runs.at(-1);
+  env.finish = (conclusion = 'success') => Object.assign(env.lastRun(), { status: 'completed', conclusion });
+  env.feedFor = (topic, n) => env.bq.rows.feed.push(...Array.from({ length: n }, (_, i) => ({
+    video_id: `pq${String(i).padStart(9, '0')}`, topic, title: `${topic} ${i}`, channel_title: 'Excel channel', duration_sec: 45,
+    published_at: null, score: 8, reason: 'Clear.', first_seen_at: new Date().toISOString(), built_at: new Date().toISOString() })));
+  return env;
+}
+
+test('requests: a visitor asks, confirms with the emailed code, the queue runs it in GitHub, and an email says when it is ready', () => {
+  const env = requestsEnv();
+  const res = env.ask();
+  assert.deepEqual([res.needsCode, res.sentTo, res.topic, res.minutes], [true, 'a…@example.com', 'Power Query in Excel', 10]);
+  assert.deepEqual(res.phrases, PQ.search_terms);
+  assert.equal(res.rules, PQ.guidance);
+  assert.equal(env.mails.at(-1).to, 'ann@example.com');
+  assert.match(env.mails.at(-1).subject, /^FocusFeed code: \d{6}$/);
+  assert.match(env.suggest.calls.at(-1).body.systemInstruction.parts[0].text, /- allowed: true only if/);
+  assert.deepEqual(env.requests(), [], 'nothing is saved before the code');
+  const wrong = env.code() === '000000' ? '111111' : '000000';
+  assert.throws(() => env.confirm(res, { code: wrong }), /Wrong code\. 4 tries left/);
+  assert.throws(() => env.confirm(res, { viewer: VISITOR_B }), /expired/, 'another browser can\'t use it');
+
+  const done = env.confirm(res);
+  assert.equal(done.status, 'running');
+  assert.match(done.message, /Setting up now/);
+  assert.deepEqual(env.gh.dispatches.at(-1), { ref: 'main', inputs: { command: 'daily', topic: 'Power Query in Excel', request_id: done.request_id } });
+  assert.equal(env.lastRun().display_title, `Request ${done.request_id}`);
+  const row = env.call('getSettingsPage').topics.find(t => t.TOPIC === 'Power Query in Excel');
+  assert.deepEqual([row.visibility, row.owner, row.SCORING_GUIDANCE, row.LANGUAGE_FILTER], ['private', 'ann@example.com', PQ.guidance, 'en']);
+  assert.equal(env.run(`viewerEmail_(getSpreadsheet_(), '${VISITOR_A}')`), 'ann@example.com');
+  let list = env.run(`getWatchList({ viewer: '${VISITOR_A}' })`);
+  assert.deepEqual(list.mine.map(r => [r.topic, r.status]), [['Power Query in Excel', 'running']]);
+  assert.ok(!list.topics.some(t => t.TOPIC === 'Power Query in Excel'), 'not watchable until it is ready');
+  assert.deepEqual(env.run('dispatchRequests()'), { state: 'running', request: done.request_id });
+
+  env.finish();
+  env.feedFor('Power Query in Excel', 12); // what the run's dbt build makes
+  env.mails.length = 0;
+  assert.deepEqual(env.run('dispatchRequests()'), { state: 'idle' });
+  const r = env.requests()[0];
+  assert.deepEqual([r.status, r.videos, r.run_url], ['ready', '12', env.lastRun().html_url]);
+  assert.equal(env.mails.length, 1);
+  assert.equal(env.mails[0].to, 'ann@example.com');
+  assert.equal(env.mails[0].subject, 'Your FocusFeed for “Power Query in Excel” is ready');
+  assert.match(env.mails[0].body, /Open FocusFeed: https:\/\/script\.google\.com\/macros\/s\/APP\/exec/);
+  list = env.run(`getWatchList({ viewer: '${VISITOR_A}' })`);
+  assert.deepEqual(list.mine.map(r2 => [r2.status, r2.message]), [['ready', 'Ready: 12 videos.']]);
+  assert.deepEqual(list.topics.find(t => t.TOPIC === 'Power Query in Excel'), { TOPIC: 'Power Query in Excel', featured: false, mine: true });
+  const page = env.run(`getFeedPage({ viewer: '${VISITOR_A}', topic: 'Power Query in Excel', seed: 's' })`);
+  assert.deepEqual([page.topic, page.videos.length], ['Power Query in Excel', 12]);
+  assert.notEqual(env.run(`getFeedPage({ viewer: '${VISITOR_B}', topic: 'Power Query in Excel', seed: 's' })`).topic, 'Power Query in Excel', 'private to the visitor who asked');
+  const log = env.book.getSheetByName('access_log').rows().map(x => [x[1], x[2], x[3]]);
+  assert.ok(log.some(x => x[0] === 'a…@example.com' && x[1] === 'requested "Power Query in Excel"'));
+
+  env.suggest.answer = Object.assign({}, PQ, { topic: 'Excel pivot tables' });
+  const again = env.ask({ description: 'excel pivot tables' });
+  assert.equal(again.needsCode, false, 'the email is known on this browser');
+  assert.equal(env.confirm(again).status, 'running');
+});
+
+test('requests: limits stop early: bad email, refused topic, one on the way, three a week, a full queue, too much asking, a blocked email', () => {
+  const env = requestsEnv();
+  assert.throws(() => env.ask({ viewer: 'nope' }), /Reload the page/);
+  assert.throws(() => env.ask({ email: 'not an email' }), /valid email/);
+  assert.throws(() => env.ask({ description: 'ab' }), /few words/);
+  env.suggest.answer = Object.assign({}, PQ, { allowed: false, why: 'That isn’t something to learn from videos.' });
+  assert.throws(() => env.ask(), /FocusFeed can’t make a feed for that\. That isn’t something to learn from videos\./);
+  assert.equal(env.mails.length, 0, 'no code for a refused topic');
+  env.suggest.answer = PQ;
+  const first = env.confirm(env.ask());
+  assert.throws(() => env.ask({ viewer: VISITOR_B }), /“Power Query in Excel” is still on the way\. One at a time\./);
+
+  const add = (email, status, daysAgo = 0) => env.run(`appendRequest_(getSpreadsheet_(), ${JSON.stringify({
+    request_id: 'r' + Math.random().toString(16).slice(2, 12), requested_at: new Date(Date.now() - daysAgo * 86400e3).toISOString(), email, viewer_id: VISITOR_C,
+    topic: 'Old topic', description: '', status, priority: 0 })})`);
+  ['ready', 'empty', 'failed'].forEach(st => add('bob@example.com', st, 2));
+  add('bob@example.com', 'ready', 9); // older than a week: doesn't count
+  assert.throws(() => env.ask({ viewer: VISITOR_C, email: 'bob@example.com' }), /3 topics this week/);
+  for (let i = 0; i < 15; i++) add(`q${i}@example.com`, 'queued');
+  assert.throws(() => env.ask({ viewer: VISITOR_C, email: 'carol@example.com' }), /queue is full/);
+
+  const fresh = requestsEnv();
+  fresh.cache['REQ_SUGGEST_V_' + VISITOR_C] = '5';
+  assert.throws(() => fresh.ask({ viewer: VISITOR_C, email: 'dan@example.com' }), /a lot of asking/);
+  const r = fresh.confirm(fresh.ask());
+  fresh.call('queueAction', { request_id: r.request_id, action: 'block' });
+  assert.throws(() => fresh.ask({ viewer: VISITOR_B, email: 'ANN@example.com' }), /This email can’t ask for topics/);
+  assert.ok(first.request_id);
+});
+
+test('requests: with no room left today a request waits its turn, keeping room for the daily topic, and starts by itself', () => {
+  const env = requestsEnv();
+  env.bq.unitsToday = 5000; // the daily topic hasn't run yet: 5,050 units stay for it
+  const res = env.confirm(env.ask());
+  assert.deepEqual([res.status, res.position], ['queued', 1]);
+  assert.match(res.message, /^#1 in line\. YouTube allows FocusFeed about 1 new topic a day, so yours starts after the daily limit resets today at .+\. You’ll get an email when it’s ready\.$/);
+  assert.equal(env.gh.dispatches.length, 0);
+  assert.deepEqual(env.run('dispatchRequests()'), { state: 'waiting', request: res.request_id });
+  env.gh.scheduleRuns = [{ id: 1, created_at: new Date().toISOString(), status: 'completed', conclusion: 'success' }]; // the daily run happened
+  assert.deepEqual(env.run('dispatchRequests()'), { state: 'started', request: res.request_id }, '9,700 − 5,000 leaves room for one');
+  assert.equal(env.gh.dispatches.at(-1).inputs.request_id, res.request_id);
+  const q = env.call('getQueue');
+  assert.deepEqual([q.quota.used, q.quota.dailyDone, q.quota.room, q.quota.perDay], [5000, true, 1, 1]);
+});
+
+test('requests: a public topic with the same name is offered at once, with no code and no queue', () => {
+  const env = requestsEnv(Object.assign({}, PQ, { topic: 'sql window functions' }));
+  env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { visibility: 'public' }) });
+  assert.deepEqual(env.ask(), { existing: 'SQL window functions' });
+  assert.equal(env.mails.length, 0);
+  assert.deepEqual(env.requests(), []);
+});
+
+test('requests: a run that fails or finds nothing tells the visitor; the admin can run it again, move one up, or cancel', () => {
+  const env = requestsEnv();
+  const a = env.confirm(env.ask());
+  env.finish('failure');
+  env.mails.length = 0;
+  env.run('dispatchRequests()');
+  assert.equal(env.requests()[0].status, 'failed');
+  assert.equal(env.mails[0].subject, 'FocusFeed: “Power Query in Excel” didn’t work out');
+
+  env.bq.unitsToday = 9000; // no room: the next ones wait
+  env.suggest.answer = Object.assign({}, PQ, { topic: 'Excel charts' });
+  const b = env.confirm(env.ask({ viewer: VISITOR_B, email: 'bea@example.com' }), { viewer: VISITOR_B });
+  env.suggest.answer = Object.assign({}, PQ, { topic: 'Excel macros' });
+  const c = env.confirm(env.ask({ viewer: VISITOR_C, email: 'cy@example.com' }), { viewer: VISITOR_C });
+  assert.deepEqual([b.status, c.status, c.position], ['queued', 'queued', 2]);
+  assert.throws(() => env.run(`getQueue({ token: '${'f'.repeat(64)}' })`), /Sign in again as admin/);
+  let q = env.call('queueAction', { request_id: c.request_id, action: 'top' });
+  assert.deepEqual(q.requests.filter(r => r.status === 'queued').map(r => r.topic).sort(), ['Excel charts', 'Excel macros']);
+  assert.equal(env.run(`myRequests_(getSpreadsheet_(), readSettings_(getSpreadsheet_()), '${VISITOR_C}')`)[0].position, 1, 'moved up');
+  q = env.call('queueAction', { request_id: b.request_id, action: 'cancel' });
+  assert.equal(q.requests.find(r => r.request_id === b.request_id).status, 'cancelled');
+  assert.throws(() => env.call('queueAction', { request_id: b.request_id, action: 'cancel' }), /Only a waiting request/);
+
+  env.bq.unitsToday = 0;
+  env.call('queueAction', { request_id: a.request_id, action: 'retry' }); // also tries to start the next one
+  assert.equal(env.requests().find(r => r.request_id === c.request_id).status, 'running', 'the one moved up starts first');
+  env.finish();
+  env.mails.length = 0;
+  env.run('dispatchRequests()'); // Excel macros: done but nothing reached the feed; then the retried one starts
+  assert.equal(env.requests().find(r => r.request_id === c.request_id).status, 'empty');
+  assert.equal(env.mails[0].subject, 'FocusFeed: nothing for “Excel macros” yet');
+  assert.equal(env.requests().find(r => r.request_id === a.request_id).status, 'running');
+});
+
+test('requests: off unless PIPELINE = github, BigQuery and GitHub connected; Setup schedules the queue check', () => {
+  const env = requestsEnv();
+  assert.equal(env.triggers.filter(t => t.fn === 'dispatchRequests' && t.everyMinutes === 15).length, 1);
+  delete env.props.GITHUB_TOKEN;
+  assert.throws(() => env.ask(), /Asking for topics is off/);
+  assert.equal(env.run(`getWatchList({ viewer: '${VISITOR_A}' })`).requests, false);
+  assert.deepEqual(env.run('dispatchRequests()'), { state: 'off' });
+  env.g.SpreadsheetApp.getUi = () => { throw new Error('no ui'); };
+  env.g.Session.getActiveUser = () => ({ getEmail: () => '' });
+  assert.deepEqual(env.run('dispatchRequests()'), { refused: true }, 'not from the web app');
+});
+
+test('requests: Pacific midnight, the start of YouTube\'s quota day', () => {
+  const env = load();
+  const at = iso => env.run(`pacificMidnight_(new Date('${iso}')).toISOString()`);
+  assert.equal(at('2026-12-23T05:00:00Z'), '2026-12-22T08:00:00.000Z', 'winter: 21:00 PST on the 22nd');
+  assert.equal(at('2026-12-23T09:00:00Z'), '2026-12-23T08:00:00.000Z');
+  assert.equal(at('2026-07-01T12:00:00Z'), '2026-07-01T07:00:00.000Z', 'summer: PDT');
+  assert.equal(at('2026-07-01T06:59:00Z'), '2026-06-30T07:00:00.000Z');
 });
 
 test('topics (sheets storage): Settings-tab edits are kept when you switch away; renaming the showing topic renames it', () => {

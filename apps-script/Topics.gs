@@ -20,7 +20,7 @@
  */
 const TOPICS_TAB = 'Topics';
 const TOPIC_KEYS = ['TOPIC', 'SEARCH_TERMS', 'SCORING_GUIDANCE', 'MAX_VIDEO_AGE_DAYS', 'LANGUAGE_FILTER', 'MIN_SCORE'];
-const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at', 'visibility', 'featured']);
+const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at', 'visibility', 'featured', 'owner']);
 const TOPIC_LABELS = {
   TOPIC: 'Topic', SEARCH_TERMS: 'Search phrases', SCORING_GUIDANCE: 'Rules',
   MAX_VIDEO_AGE_DAYS: 'Video age', LANGUAGE_FILTER: 'Language', MIN_SCORE: 'Minimum score',
@@ -229,8 +229,8 @@ WHERE topic = @topic AND prompt_version = @prompt_version AND score IS NOT NULL`
     .some(r => r.topic === cfg.TOPIC && r.prompt_version === pv && r.score !== null);
 }
 
-/** Phase 2: starts the Pipeline workflow in GitHub Actions with workflow_dispatch. */
-function startGithubRun_(command) {
+/** Phase 2: starts the Pipeline workflow in GitHub Actions with workflow_dispatch (extra: more inputs, e.g. a request's topic). */
+function startGithubRun_(command, extra) {
   const props = PropertiesService.getScriptProperties();
   const repo = props.getProperty(GITHUB_REPO_PROP);
   const token = props.getProperty(GITHUB_TOKEN_PROP);
@@ -239,7 +239,7 @@ function startGithubRun_(command) {
       message: 'Saved. The feed switches after the next daily run in GitHub Actions. To switch right away, connect GitHub in the sheet: FocusFeed → Connect GitHub…' };
   }
   const res = githubFetch_('post', `/repos/${repo}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
-    { ref: props.getProperty('GITHUB_REF') || 'main', inputs: { command } }, token);
+    { ref: props.getProperty('GITHUB_REF') || 'main', inputs: Object.assign({ command }, extra || {}) }, token);
   if (res.code !== 204 && res.code !== 200) {
     return { mode: 'github', started: false, message: 'Saved, but the pipeline run did not start. ' + githubProblem_(res, repo) };
   }
@@ -380,6 +380,7 @@ function topicView_(t, showing) {
     last_used_at: String(t.last_used_at || ''),
     visibility: visibilityOf_(t),
     featured: isFeatured_(t),
+    owner: String(t.owner || ''),
     active: String(t.TOPIC) === showing,
   };
 }
@@ -406,17 +407,20 @@ function isFeatured_(t) {
 }
 
 /**
- * The topics this caller may watch: every topic for the admin, the public ones for visitors.
- * The featured topic comes first, then the order of the Topics tab.
+ * The topics this caller may watch: every topic for the admin; for visitors the public ones, plus
+ * the private topics their own requests made ready (viewer: their browser ID). The featured topic
+ * comes first, then the order of the Topics tab.
  */
-function watchableTopics_(ss, cfg, admin) {
+function watchableTopics_(ss, cfg, admin, viewer) {
   const sh = ss.getSheetByName(TOPICS_TAB);
   const rows = sh ? readTopics_(sh) : [];
+  const mine = admin || !viewer ? [] : myReadyTopics_(ss, viewer);
   return rows
-    .filter(t => admin || visibilityOf_(t) === 'public')
+    .filter(t => admin || visibilityOf_(t) === 'public' || mine.indexOf(String(t.TOPIC).trim()) !== -1)
     .map((t, i) => {
       const name = String(t.TOPIC).trim();
       const out = { TOPIC: name, featured: isFeatured_(t), i };
+      if (!admin && visibilityOf_(t) !== 'public') out.mine = true;
       if (admin) Object.assign(out, { visibility: visibilityOf_(t), daily: name === cfg.TOPIC });
       return out;
     })
@@ -436,14 +440,20 @@ function watchTopic_(list, cfg, asked, admin) {
   return first ? first.TOPIC : null;
 }
 
-/** Topics a viewer can pick in the app. req = { token, topic }. Open to anyone; visitors see public topics only. */
+/**
+ * Topics a viewer can pick in the app, and (for visitors) their own requests. req = { token, viewer, topic }.
+ * Open to anyone; visitors see public topics and their own.
+ */
 function getWatchList(req) {
   req = req || {};
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const admin = isAdmin_(req.token);
-  const topics = watchableTopics_(ss, cfg, admin);
-  return { admin, topics, current: watchTopic_(topics, cfg, req.topic, admin) };
+  const viewer = admin ? null : cleanViewer_(req.viewer);
+  const topics = watchableTopics_(ss, cfg, admin, viewer);
+  const out = { admin, topics, current: watchTopic_(topics, cfg, req.topic, admin), requests: requestsOn_(cfg) };
+  if (!admin) out.mine = myRequests_(ss, cfg, viewer);
+  return out;
 }
 
 /** Videos in the feed per topic, so the settings screen knows which topics are ready to watch. */
@@ -578,5 +588,6 @@ function githubProblem_(res, repo) {
   if (res.code === 401) return 'GitHub rejected the token: it may have expired or been revoked. Make a new one, then use FocusFeed → Connect GitHub… again.';
   if (res.code === 403) return `The token isn't allowed to do this. Give it the permission Actions: Read and write on ${repo}. (GitHub said: ${said})`;
   if (res.code === 404) return `GitHub can't find ${repo}'s pipeline workflow with this token. Check the repository name, and that the token has access to that repository.`;
+  if (res.code === 422 && /Unexpected inputs/i.test(said)) return 'The pipeline workflow in GitHub is older than the app: copy in the new .github/workflows/pipeline.yml (it has the topic and request_id inputs).';
   return `GitHub said: ${said}`;
 }

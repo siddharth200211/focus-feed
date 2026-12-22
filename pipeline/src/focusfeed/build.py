@@ -43,25 +43,43 @@ def dbt_vars(cfg: dict, now: datetime | None = None, topics: list[dict] | None =
     }
 
 
+def topic_config(cfg: dict, row: dict) -> tuple[dict, list[str]]:
+    """The Settings tab with one Topics row's phrases, rules and filters (blank cells: the defaults)."""
+    from .config import SETTINGS, coerce, validate
+
+    kinds = {key: (default, kind) for key, default, kind, _ in SETTINGS}
+    t = dict(cfg)
+    for k in TOPIC_KEYS:
+        default, kind = kinds[k]
+        v = row.get(k)
+        t[k] = coerce(kind, default if v is None or str(v).strip() == "" else v)
+    t["TOPIC"] = str(row.get("TOPIC") or "").strip()
+    return t, validate(t, TOPIC_KEYS)
+
+
+def requested_topic(cfg: dict, rows: list[dict], name: str) -> dict:
+    """Settings for a run started for one topic (FOCUSFEED_TOPIC: a visitor's request): that topic's
+    row of the Topics tab, searched with SETUP_SEARCHES instead of SEARCHES_PER_DAY."""
+    row = next((r for r in rows if str(r.get("TOPIC") or "").strip() == name.strip()), None)
+    if row is None:
+        raise SystemExit(f'There is no topic called "{name}" in the Topics tab.')
+    t, errors = topic_config(cfg, row)
+    if errors:
+        raise SystemExit(f'The topic "{name}" needs fixing in the Topics tab: {" ".join(errors)}')
+    t["SEARCHES_PER_DAY"] = cfg["SETUP_SEARCHES"]
+    return t
+
+
 def topic_configs(cfg: dict, rows: list[dict]) -> tuple[list[dict], list[str]]:
     """Settings for every topic in the Topics tab: the Settings tab with that topic's own phrases,
     rules and filters. The topic in Settings comes first and always uses Settings itself (the app
     keeps its Topics row in step). Rows that don't pass the Settings checks are skipped with a note."""
-    from .config import SETTINGS, coerce, validate
-
-    kinds = {key: (default, kind) for key, default, kind, _ in SETTINGS}
     out, notes, seen = [cfg], [], {cfg["TOPIC"]}
     for row in rows:
         name = str(row.get("TOPIC") or "").strip()
         if not name or name in seen:
             continue
-        t = dict(cfg)
-        for k in TOPIC_KEYS:
-            default, kind = kinds[k]
-            v = row.get(k)
-            t[k] = coerce(kind, default if v is None or str(v).strip() == "" else v)
-        t["TOPIC"] = name
-        errors = validate(t, TOPIC_KEYS)
+        t, errors = topic_config(cfg, row)
         if errors:
             notes.append(f'topic "{name}" skipped: {" ".join(errors)}')
             continue

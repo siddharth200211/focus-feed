@@ -1,11 +1,16 @@
 # Phase 4 plan: open FocusFeed to anyone with the link
 
-**Status (22 Dec 2026):** 4a (Gemini timeouts), 4b (admin sign-in, guards, public/private topics) and 4c (a feed per viewer) are done. Next: 4d.
+**Status (23 Dec 2026):** 4a (Gemini timeouts), 4b (admin sign-in, guards, public/private topics), 4c (a feed per viewer) and 4d (topic requests and the queue) are done. Left: 4e (load test, LinkedIn launch post).
 
 How 4c turned out, where it differs from the plan below:
 - The topics' rules reach dbt as a `topics` var (one entry per Topics row) instead of a `topic_settings` table: nothing new to create in BigQuery, and each build is reproducible from its vars.
 - The crowd boost is computed in the app from the events tab, so it's live, not daily: it needs no `video_crowd` model.
 - Settings → TOPIC stays, as the *daily* topic (the one the pipeline collects for). Watching any topic needs no run.
+
+How 4d turned out:
+- A request's run is the usual `daily` command with two new workflow inputs, `topic` and `request_id`; Python takes that topic's row from the Topics tab and searches `SETUP_SEARCHES` times. The run is named `Request <id>` so the app can follow it.
+- The daily run stays on GitHub's schedule. Instead of moving it, the queue keeps room for it in the quota until it has started that day.
+- A visitor's private topic is theirs through their request (by email), not through an owner check on every topic, so a visitor who asks for a topic that already exists simply gets it.
 
 **The idea.** I post the app link on LinkedIn. Anyone who clicks it lands in the app, with no sign-in needed to watch. They can:
 - watch my public topics (PySpark, Power Query, SQL…)

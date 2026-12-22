@@ -125,6 +125,13 @@ function setupInner_() {
   }
   if (cfg.STORAGE === 'bigquery') out.push(ensureHourlyTrigger_('runLoadEvents', 'Events load into BigQuery'));
   else deleteTriggersFor_('runLoadEvents');
+  if (cfg.PIPELINE === 'github' && cfg.STORAGE === 'bigquery') {
+    deleteTriggersFor_('dispatchRequests');
+    ScriptApp.newTrigger('dispatchRequests').timeBased().everyMinutes(15).create();
+    out.push('✓ Topic requests: the queue is checked every 15 minutes');
+  } else {
+    deleteTriggersFor_('dispatchRequests');
+  }
   out.push(ensureDailyTrigger_('checkPipelineHealth', (cfg.COLLECT_HOUR + ALERT_DELAY_HOURS) % 24,
     'Pipeline check (emails you if a step failed or didn\'t run)'));
 

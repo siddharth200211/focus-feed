@@ -50,6 +50,14 @@ def main(argv: list[str] | None = None) -> int:
     errors = config_mod.validate(cfg)
     if errors:
         sys.exit("Fix the Settings tab first: " + " ".join(errors))
+    # A run for one topic (a visitor's request, started by the app's queue): that topic's rules
+    # and phrases instead of the Settings topic's, and SETUP_SEARCHES searches.
+    requested = os.environ.get("FOCUSFEED_TOPIC", "").strip()
+    if requested and args.command in ("collect", "score", "build"):
+        from .build import requested_topic
+
+        cfg = requested_topic(cfg, sheet.table("Topics"), requested)
+        print(f'Topic for this run: "{cfg["TOPIC"]}" (request {os.environ.get("FOCUSFEED_REQUEST", "?")})')
     store = make_store(cfg)
     sheet_dataset = config_mod.parse(raw, env={})["BQ_DATASET"]
     if (args.command in WRITES and cfg["BQ_DATASET"] == sheet_dataset and cfg["PIPELINE"] != "github"):
@@ -105,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         from .score import score, summary
 
         store.ensure()
-        s = score(cfg, store, Gemini(os.environ.get("GEMINI_API_KEY", "")), events=lambda: sheet.table("events"))
+        # The owner's likes are the taste examples for the owner's topics only, not a visitor's.
+        events = None if requested else (lambda: sheet.table("events"))
+        s = score(cfg, store, Gemini(os.environ.get("GEMINI_API_KEY", "")), events=events)
         print("\n".join(summary(s)))
         return 0
     if args.command == "build":

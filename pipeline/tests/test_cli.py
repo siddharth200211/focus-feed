@@ -14,6 +14,10 @@ class Sheet:
         return self.settings
 
     def table(self, tab):
+        if tab == "Topics":
+            return [{"TOPIC": "TOEFL", "MIN_SCORE": "7"},
+                    {"TOPIC": "Power Query in Excel", "SEARCH_TERMS": "Power Query tips", "SCORING_GUIDANCE": "Excel only.",
+                     "MIN_SCORE": "6", "LANGUAGE_FILTER": "en", "visibility": "private", "owner": "someone@example.com"}]
         assert tab == "events"
         return [{"event_at": 45960.5, "video_id": "v0000000001", "event_type": "like"}]
 
@@ -52,6 +56,24 @@ def test_score_command(env, capsys):
     assert "Scored 30 videos in 2 Gemini calls (main-001)" in out
     assert "liked v0000000001" in gem.calls[0]["system"], "taste comes from the events tab"
     assert len(store.rows["scored_videos"]) == 30
+
+
+def test_a_run_for_a_requested_topic_uses_its_row_and_no_taste(env, capsys, monkeypatch):
+    """The app's queue starts runs with FOCUSFEED_TOPIC: a visitor's topic, not the Settings one."""
+    store, gem, settings = env
+    seen = {}
+    monkeypatch.setattr(cli, "make_store", lambda cfg: (seen.update(cfg=cfg), store)[1])
+    monkeypatch.setenv("FOCUSFEED_TOPIC", "Power Query in Excel")
+    monkeypatch.setenv("FOCUSFEED_REQUEST", "r-123")
+    assert cli.main(["score"]) == 0
+    cfg = seen["cfg"]
+    assert (cfg["TOPIC"], cfg["MIN_SCORE"], cfg["LANGUAGE_FILTER"], cfg["SCORING_GUIDANCE"]) == ("Power Query in Excel", 6, "en", "Excel only.")
+    assert cfg["SEARCHES_PER_DAY"] == 30, "a first run searches SETUP_SEARCHES times"
+    assert "liked v0000000001" not in gem.calls[0]["system"], "the owner's likes stay with the owner's topics"
+    assert 'Topic for this run: "Power Query in Excel" (request r-123)' in capsys.readouterr().out
+    monkeypatch.setenv("FOCUSFEED_TOPIC", "Nope")
+    with pytest.raises(SystemExit, match='no topic called "Nope"'):
+        cli.main(["score"])
 
 
 def test_seed_copies_from_the_settings_dataset_by_default(env, capsys):

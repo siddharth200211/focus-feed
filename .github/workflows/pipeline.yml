@@ -6,6 +6,9 @@
 #  - daily at 09:15 UTC (14:45 IST): collect, score, build (each runs even if the one before
 #    failed, so leftovers still get scored and the feed is rebuilt from what there is)
 #  - Actions → "Pipeline" → Run workflow: run one command by hand
+#  - the web app's queue (apps-script/Requests.gs): `daily` for one topic a visitor asked for,
+#    with the inputs topic and request_id; the run is named "Request <request_id>" so the app
+#    can follow it
 #      check   settings, keys, Gemini model names, BigQuery access
 #      setup   create the dataset and tables
 #      seed    copy Phase 1's raw_videos, scored_videos and events into an empty BQ_DATASET
@@ -16,6 +19,7 @@
 # Google sign-in is keyless (Workload Identity Federation): see docs/phase2-setup.md for the
 # variables and secrets. Without WIF_PROVIDER the scheduled jobs skip themselves.
 name: Pipeline
+run-name: ${{ inputs.request_id && format('Request {0}', inputs.request_id) || github.event.head_commit.message || github.event.pull_request.title || 'Pipeline' }}
 
 on:
   push:
@@ -32,6 +36,14 @@ on:
         type: choice
         options: [check, setup, seed, daily, collect, score, build, compare, adopt]
         default: check
+      topic:
+        description: Run collect / score for this topic of the Topics tab instead of the Settings one (the app's queue sets it)
+        required: false
+        default: ''
+      request_id:
+        description: The app's request this run is for (names the run)
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -71,6 +83,8 @@ jobs:
       YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       COMMAND: ${{ github.event_name == 'schedule' && 'daily' || inputs.command }}
+      FOCUSFEED_TOPIC: ${{ inputs.topic }}
+      FOCUSFEED_REQUEST: ${{ inputs.request_id }}
     steps:
       - name: Check pipeline settings
         id: cfg

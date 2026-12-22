@@ -7,7 +7,7 @@ Under the hood it's a small data pipeline, built twice. A daily job collects Sho
 - **Phase 1** runs the whole pipeline in Google Apps Script, so it needs nothing but a Google account (with Google Sheets or BigQuery as storage).
 - **Phase 2** moves collect, score and the feed build to **Python + dbt on GitHub Actions**, against the same tables, settings and web app.
 - **Phase 3** lets you switch topics from your phone: saved topics behind admin sign-in, Gemini-suggested search phrases and rules, and a pipeline run started from the app ([below](#switch-topics-from-the-app-phase-3)).
-- **Phase 4 (in progress)** opens the app to anyone with the link: public and private topics, admin sign-in with a password and an emailed code, an access log, and a feed per viewer: everyone picks their own topic and gets their own history ([plan](docs/phase4-plan.md)).
+- **Phase 4** opens the app to anyone with the link: public and private topics, admin sign-in with a password and an emailed code, an access log, a feed per viewer, and topic requests from visitors with a queue that shares out the YouTube quota ([below](#visitors-ask-for-topics-phase-4), [plan](docs/phase4-plan.md)).
 - **Airflow (optional):** the same three steps as an Airflow DAG on your own computer, in Docker ([airflow/](airflow/README.md)).
 
 > **Status (November 2026):** Phase 2 runs FocusFeed. It ran every day beside Phase 1 in its own dataset for four days, the two feeds were compared, and on 18 November it took over the main dataset. Apps Script still serves the web app, holds the Settings tab and loads events every night. See [Validating the migration](#validating-the-migration) for how the switch was checked.
@@ -139,6 +139,18 @@ The row of the topic you're watching always mirrors Settings, so edits made in t
 **The feed holds every topic.** The dbt build makes the `feed` table for every row of the Topics tab, each under its own rules, so switching what you watch needs no pipeline run. The topic in Settings is the *daily* topic: the one the pipeline collects and scores new videos for. In the app, **Watch** switches what you watch, **Collect daily** makes a topic the daily one, and **Set up this feed** runs the pipeline for a topic that has no videos yet. Visitors' events are kept apart in the marts: `viewing_daily` and `engagement_by_score` are yours, `visitors_daily` counts visitors.
 
 **Security notes:** every public function of an Apps Script web app can be called from the browser with `google.script.run`. The settings functions check the admin session first; Setup, Check setup and the key, password and GitHub prompts refuse to run outside the sheet's menu; and the pipeline jobs and emails (`runCollect`, `runScore`, `checkPipelineHealth` and friends) only run for the menu, the script editor, or one of the project's own triggers, whose ID a browser can't know.
+
+## Visitors ask for topics (Phase 4)
+
+Anyone with the link can tap **+ Ask for a topic** under the gear, describe what they want to learn and give an email address.
+
+1. Gemini turns the description into a topic, search phrases and scoring rules, and refuses anything that isn't a learning topic or isn't suitable for a general audience. A public topic with the same name is offered right away instead.
+2. The first time on a phone or computer, a 6-digit code goes to that email (from the Gmail that owns the script). After that, the browser is known.
+3. The topic is added as **private** (only that visitor and the admin see it) and the request joins the queue in the **requests** tab.
+4. **The queue** ([`Requests.gs`](apps-script/Requests.gs)) starts one run at a time in GitHub Actions: `daily` for that topic, with `SETUP_SEARCHES` searches, named `Request <id>`. A new topic's first run costs about 3,000 YouTube units. Until the scheduled daily run has happened, the queue keeps room for it; whatever is left of the day's 9,700 units decides how many requests start today, and the rest start by themselves after the reset at midnight Pacific. A trigger checks every 15 minutes.
+5. When the run is done, the visitor gets an email, and the topic appears under **My topics** on their browser. The admin can make it public from its Edit screen.
+
+**Limits:** one request on the way per email, 3 per email a week, 15 waiting in all, 5 Gemini suggestions per browser and 100 in all a day, 3 codes per email an hour, about 60 emails to visitors a day. In the app, the admin's **Visitors' requests** screen shows today's YouTube room and every request, and can move one up, cancel, run again or block an email. With `SEARCHES_PER_DAY` at 30, about two new topics fit in a day.
 
 ## Settings
 
