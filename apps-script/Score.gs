@@ -64,7 +64,12 @@ function scoringPrompt_(topic, taste, rules) {
 }
 
 /** Menu item and daily trigger. */
-function runScore() {
+function runScore(e) {
+  if (!trustedCaller_(e)) return refused_('runScore');
+  return runScore_();
+}
+
+function runScore_() {
   if (runsInGithub_('Score')) return;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return tell_('FocusFeed', 'Another FocusFeed job is running. Try again in a few minutes.');
@@ -82,9 +87,10 @@ function runScore() {
 }
 
 /** One-off trigger set by a run that ran out of time. */
-function continueScore() {
+function continueScore(e) {
+  if (!trustedCaller_(e)) return refused_('continueScore');
   deleteTriggersFor_('continueScore');
-  runScore();
+  return runScore_();
 }
 
 function score_() {

@@ -8,23 +8,20 @@
  *              in GitHub Actions when PIPELINE = github (FocusFeed → Connect GitHub…), otherwise
  *              as one-off Apps Script jobs. A topic that already has scores under the same rules
  *              only needs its feed rebuilt; a new one is collected and scored first.
- *  PIN         the web app has no login, so every settings call checks a PIN (FocusFeed → Set app
- *              PIN…). Only a salted hash is stored; 5 wrong tries lock the screen for 15 minutes.
+ *  Admin       every settings call needs an admin session (Admin.gs): the admin password, then a
+ *              code emailed to the owner. Each change is written to the access_log tab.
+ *  Visibility  each topic is public (visitors can watch it) or private (only a signed-in admin
+ *              sees it). Topics start private.
  *  Suggest     Gemini turns a plain description ("SQL window functions and CTEs for interviews")
  *              into a topic, search phrases and scoring rules, which you edit before saving.
  */
 const TOPICS_TAB = 'Topics';
 const TOPIC_KEYS = ['TOPIC', 'SEARCH_TERMS', 'SCORING_GUIDANCE', 'MAX_VIDEO_AGE_DAYS', 'LANGUAGE_FILTER', 'MIN_SCORE'];
-const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at']);
+const TOPICS_HEADER = TOPIC_KEYS.concat(['description', 'last_used_at', 'visibility']);
 const TOPIC_LABELS = {
   TOPIC: 'Topic', SEARCH_TERMS: 'Search phrases', SCORING_GUIDANCE: 'Rules',
   MAX_VIDEO_AGE_DAYS: 'Video age', LANGUAGE_FILTER: 'Language', MIN_SCORE: 'Minimum score',
 };
-const PIN_HASH_PROP = 'APP_PIN_HASH';
-const PIN_SALT_PROP = 'APP_PIN_SALT';
-const PIN_FAILS_KEY = 'APP_PIN_FAILS';
-const PIN_MAX_TRIES = 5;
-const PIN_LOCK_SECONDS = 15 * 60;
 const GITHUB_REPO_PROP = 'GITHUB_REPO';
 const GITHUB_TOKEN_PROP = 'GITHUB_TOKEN';
 const GITHUB_API = 'https://api.github.com';
@@ -52,12 +49,12 @@ const TOPIC_SUGGEST_SCHEMA = {
   required: ['topic', 'search_terms', 'guidance', 'max_video_age_days', 'language'],
 };
 
-/* ---------- called by the web app (every call checks the PIN) ---------- */
+/* ---------- called by the web app (every call needs an admin session) ---------- */
 
 /** The settings screen: saved topics (the one showing now first), and what the screen can do. */
 function getSettingsPage(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const sh = ensureTopicsTab_(ss, cfg).sh;
@@ -76,7 +73,7 @@ function getSettingsPage(req) {
 /** Gemini's suggestion for a new topic from a plain description; nothing is saved. */
 function suggestTopic(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   const description = String(req.description || '').replace(/\s+/g, ' ').trim();
   if (description.length < 3) throw new Error('Describe what you want to learn in a few words first.');
   if (description.length > 400) throw new Error('Keep the description under 400 characters.');
@@ -99,12 +96,12 @@ function suggestTopic(req) {
 }
 
 /**
- * Saves a new or edited topic. req = { pin, topic: {...}, original: name before editing, apply }.
+ * Saves a new or edited topic. req = { token, topic: {...}, original: name before editing, apply }.
  * With apply (or when editing the topic showing now) it also switches to it.
  */
 function saveTopic(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   return withSettingsLock_(() => {
     const ss = getSpreadsheet_();
     const cfg = readSettings_(ss);
@@ -118,33 +115,42 @@ function saveTopic(req) {
     const clash = topics.find(x => x !== original && String(x.TOPIC).toLowerCase() === t.TOPIC.toLowerCase());
     if (clash) throw new Error(`You already have a topic called "${clash.TOPIC}".`);
     const wasShowing = !!original && String(original.TOPIC) === cfg.TOPIC;
+    // Only a change to the topic's rules or phrases needs the feed rebuilt (not visibility or the description).
+    const rulesChanged = !original || TOPIC_KEYS.some(k => String(original[k]) !== String(t[k]));
     writeTopicRow_(sh, Object.assign({ last_used_at: '' }, original || {}, t));
-    if (req.apply || wasShowing) return Object.assign({ saved: t.TOPIC }, applyTopicInner_(ss, t.TOPIC, { synced: true }));
+    logAccess_('admin', `${original ? 'edited' : 'added'} topic "${t.TOPIC}" (${t.visibility})`, 'ok', req.device);
+    if (req.apply || (wasShowing && rulesChanged)) return Object.assign({ saved: t.TOPIC }, applyTopicInner_(ss, t.TOPIC, { synced: true }));
     return { saved: t.TOPIC, started: false };
   });
 }
 
-/** Switches the feed to a saved topic. req = { pin, topic }. */
+/** Switches the feed to a saved topic. req = { token, topic }. */
 function applyTopic(req) {
   req = req || {};
-  checkPin_(req.pin);
-  return withSettingsLock_(() => applyTopicInner_(getSpreadsheet_(), String(req.topic || ''), {}));
+  requireAdmin_(req.token);
+  return withSettingsLock_(() => {
+    const res = applyTopicInner_(getSpreadsheet_(), String(req.topic || ''), {});
+    logAccess_('admin', `switched to "${res.topic}"`, res.started ? 'run started' : 'saved', req.device);
+    return res;
+  });
 }
 
 /** Collects, scores and rebuilds the topic showing now (uses about half a day's YouTube quota). */
 function collectNow(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   return withSettingsLock_(() => {
     const ss = getSpreadsheet_();
-    return applyTopicInner_(ss, readSettings_(ss).TOPIC, { refresh: true });
+    const res = applyTopicInner_(ss, readSettings_(ss).TOPIC, { refresh: true });
+    logAccess_('admin', `new videos for "${res.topic}"`, res.started ? 'run started' : 'saved', req.device);
+    return res;
   });
 }
 
 /** Removes a saved topic (not the one showing now). Its videos and scores stay in storage. */
 function deleteTopic(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   return withSettingsLock_(() => {
     const ss = getSpreadsheet_();
     const cfg = readSettings_(ss);
@@ -153,17 +159,18 @@ function deleteTopic(req) {
     if (!t) throw new Error(`There's no saved topic called "${req.topic}".`);
     if (String(t.TOPIC) === cfg.TOPIC) throw new Error("You can't delete the topic showing now. Switch to another topic first.");
     sh.deleteRows(t.row, 1);
+    logAccess_('admin', `deleted topic "${t.TOPIC}"`, 'ok', req.device);
     return { deleted: String(t.TOPIC) };
   });
 }
 
 /**
- * Progress of the run a switch started. req = { pin, since, mode, command }.
+ * Progress of the run a switch started. req = { token, since, mode, command }.
  * Returns { state: queued | running | done | failed, step: collect | score | build | null, url }.
  */
 function getRunStatus(req) {
   req = req || {};
-  checkPin_(req.pin);
+  requireAdmin_(req.token);
   const since = Date.parse(req.since);
   if (!since) throw new Error('There is no run to check.');
   return req.mode === 'apps_script' ? scriptRunStatus_(since, req.command) : githubRunStatus_(since);
@@ -236,16 +243,25 @@ function startScriptRun_(command) {
   return { mode: 'apps_script', started: true };
 }
 
-function topicCollect() {
+function topicCollect(e) {
+  if (!trustedCaller_(e)) return refused_('topicCollect');
   deleteTriggersFor_('topicCollect');
   try {
-    runCollect();
+    runCollect_();
   } finally {
     ScriptApp.newTrigger('topicScore').timeBased().after(30 * 1000).create(); // score what was found, even after an error
   }
 }
-function topicScore() { deleteTriggersFor_('topicScore'); runScore(); }
-function topicBuild() { deleteTriggersFor_('topicBuild'); runBuildFeed(); }
+function topicScore(e) {
+  if (!trustedCaller_(e)) return refused_('topicScore');
+  deleteTriggersFor_('topicScore');
+  runScore_();
+}
+function topicBuild(e) {
+  if (!trustedCaller_(e)) return refused_('topicBuild');
+  deleteTriggersFor_('topicBuild');
+  runBuildFeed_();
+}
 
 function githubRunStatus_(since) {
   const props = PropertiesService.getScriptProperties();
@@ -298,6 +314,12 @@ function ensureTopicsTab_(ss, cfg) {
     sh.getRange(1, 1, 1, TOPICS_HEADER.length).setValues([TOPICS_HEADER]).setFontWeight('bold');
     sh.setFrozenRows(1);
     sh.getRange(2, 1, sh.getMaxRows() - 1, TOPICS_HEADER.length).setNumberFormat('@'); // plain text, no date guessing
+  } else {
+    // Older tabs lack the newer columns (visibility): they are added on the right, so rows stay put.
+    const head = sh.getRange(1, 1, 1, TOPICS_HEADER.length).getValues()[0].map(String);
+    if (head.join('\u0001') !== TOPICS_HEADER.join('\u0001')) {
+      sh.getRange(1, 1, 1, TOPICS_HEADER.length).setValues([TOPICS_HEADER]).setFontWeight('bold');
+    }
   }
   if (cfg && cfg.TOPIC) {
     const current = topicFromSettings_(cfg);
@@ -346,12 +368,26 @@ function topicView_(t, showing) {
     MIN_SCORE: t.MIN_SCORE === '' || t.MIN_SCORE === null || t.MIN_SCORE === undefined ? 7 : Number(t.MIN_SCORE),
     description: String(t.description || ''),
     last_used_at: String(t.last_used_at || ''),
+    visibility: visibilityOf_(t),
     active: String(t.TOPIC) === showing,
   };
 }
 
 function settingDef_(key) {
   return SETTINGS.find(s => s.key === key);
+}
+
+/** public or private. A blank cell (rows from before Phase 4) counts as private. */
+function visibilityOf_(t) {
+  return String((t && t.visibility) || '').trim().toLowerCase() === 'public' ? 'public' : 'private';
+}
+
+/** Can visitors (no admin session) watch this topic? Only when its Topics row says public. */
+function topicIsPublic_(ss, name) {
+  const sh = ss.getSheetByName(TOPICS_TAB);
+  if (!sh || !name) return false;
+  const t = readTopics_(sh).find(x => String(x.TOPIC).trim() === String(name).trim());
+  return !!t && visibilityOf_(t) === 'public';
 }
 
 /** Tidies a topic from the form and checks it with the same rules as the Settings tab. */
@@ -368,6 +404,7 @@ function cleanTopic_(input) {
     LANGUAGE_FILTER: String(input.LANGUAGE_FILTER || '').trim().toLowerCase(),
     MIN_SCORE: num(input.MIN_SCORE, 7),
     description: String(input.description || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    visibility: input.visibility === 'public' ? 'public' : 'private',
   };
   const cfg = {};
   SETTINGS.forEach(s => { cfg[s.key] = coerceSetting_(s, s.def); });
@@ -408,53 +445,14 @@ function withSettingsLock_(fn) {
   }
 }
 
-/* ---------- PIN ---------- */
-
-function checkPin_(pin) {
-  const props = PropertiesService.getScriptProperties();
-  const hash = props.getProperty(PIN_HASH_PROP);
-  if (!hash) throw new Error('The settings screen is off. In the FocusFeed sheet, use FocusFeed → Set app PIN… first.');
-  const cache = CacheService.getScriptCache();
-  const fails = Number(cache.get(PIN_FAILS_KEY)) || 0;
-  if (fails >= PIN_MAX_TRIES) throw new Error('Too many wrong PINs. Try again in 15 minutes.');
-  const ok = /^\d{4,12}$/.test(String(pin)) && sha256Hex_(props.getProperty(PIN_SALT_PROP) + ':' + pin) === hash;
-  if (!ok) {
-    cache.put(PIN_FAILS_KEY, String(fails + 1), PIN_LOCK_SECONDS);
-    const left = PIN_MAX_TRIES - fails - 1;
-    throw new Error(left > 0 ? `Wrong PIN. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong PINs. Try again in 15 minutes.');
-  }
-  cache.remove(PIN_FAILS_KEY);
-}
+/* ---------- hashing ---------- */
 
 function sha256Hex_(text) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8)
     .map(b => ('0' + ((b + 256) % 256).toString(16)).slice(-2)).join('');
 }
 
-/* ---------- menu: PIN and GitHub ---------- */
-
-function setAppPin() {
-  const ui = ui_();
-  if (!ui) throw new Error('Run this from the FocusFeed menu in the spreadsheet.');
-  const r = ui.prompt('App PIN',
-    'Choose a PIN of 4 to 12 digits. The FocusFeed app asks for it before you can change topics.\n\n' +
-    'Only a salted hash of it is saved, in Script Properties. Leave the box empty and press OK to turn the app\'s settings screen off.',
-    ui.ButtonSet.OK_CANCEL);
-  if (r.getSelectedButton() !== ui.Button.OK) return;
-  const pin = r.getResponseText().trim();
-  const props = PropertiesService.getScriptProperties();
-  CacheService.getScriptCache().remove(PIN_FAILS_KEY);
-  if (!pin) {
-    props.deleteProperty(PIN_HASH_PROP);
-    props.deleteProperty(PIN_SALT_PROP);
-    return tell_('FocusFeed', 'App PIN removed: the settings screen in the app is off.');
-  }
-  if (!/^\d{4,12}$/.test(pin)) return tell_('PIN not saved', 'Use 4 to 12 digits.');
-  const salt = Utilities.getUuid();
-  props.setProperty(PIN_SALT_PROP, salt);
-  props.setProperty(PIN_HASH_PROP, sha256Hex_(salt + ':' + pin));
-  tell_('FocusFeed', 'App PIN saved ✓\n\nIn the app, tap the settings button (top right) to switch or add topics.');
-}
+/* ---------- menu: GitHub ---------- */
 
 function connectGithub() {
   const ui = ui_();

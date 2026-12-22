@@ -6,7 +6,8 @@ Under the hood it's a small data pipeline, built twice. A daily job collects Sho
 
 - **Phase 1** runs the whole pipeline in Google Apps Script, so it needs nothing but a Google account (with Google Sheets or BigQuery as storage).
 - **Phase 2** moves collect, score and the feed build to **Python + dbt on GitHub Actions**, against the same tables, settings and web app.
-- **Phase 3** lets you switch topics from your phone: saved topics behind a PIN, Gemini-suggested search phrases and rules, and a pipeline run started from the app ([below](#switch-topics-from-the-app-phase-3)).
+- **Phase 3** lets you switch topics from your phone: saved topics behind admin sign-in, Gemini-suggested search phrases and rules, and a pipeline run started from the app ([below](#switch-topics-from-the-app-phase-3)).
+- **Phase 4 (in progress)** opens the app to anyone with the link: public and private topics, admin sign-in with a password and an emailed code, and an access log ([plan](docs/phase4-plan.md)).
 - **Airflow (optional):** the same three steps as an Airflow DAG on your own computer, in Docker ([airflow/](airflow/README.md)).
 
 > **Status (November 2026):** Phase 2 runs FocusFeed. It ran every day beside Phase 1 in its own dataset for four days, the two feeds were compared, and on 18 November it took over the main dataset. Apps Script still serves the web app, holds the Settings tab and loads events every night. See [Validating the migration](#validating-the-migration) for how the switch was checked.
@@ -125,14 +126,17 @@ The gear button at the top of the feed opens your saved topics. Pick one and the
 
 **One-time setup** (in the sheet, after updating the code and running **FocusFeed → Setup** once, which adds the **Topics** tab):
 
-1. **FocusFeed → Set app PIN…**: 4 to 12 digits. The web app has no login, so every settings call checks it. Only a salted SHA-256 hash is stored, in Script Properties; 5 wrong tries lock the screen for 15 minutes.
+1. **FocusFeed → Set admin password…**: at least 10 characters. In the app, the gear asks for it, then emails a 6-digit code to the account that owns the script; the device then stays signed in for 30 days. Only salted SHA-256 hashes of the password, the codes and the sessions are stored, in Script Properties. 5 wrong passwords lock sign-in for 15 minutes, 5 wrong tries end a code, a code lasts 10 minutes and at most 5 are sent an hour. Saving a new password signs out every device.
 2. With `PIPELINE = github`: **FocusFeed → Connect GitHub…** with your repository (`owner/name`) and a fine-grained personal access token. Create it in GitHub → Settings → Developer settings → Fine-grained tokens, with access to **this repository only** and one permission, **Actions: Read and write**. It is checked against the Pipeline workflow before it is saved, it lives in Script Properties, and the page never sees it. Without it, a switch is saved and shows up after the next daily run.
+3. In the app, open **Edit** on each topic visitors may watch and tick **Visitors can watch this topic**. Topics start private: anyone with the link sees a private feed as "not public yet", and only a signed-in admin sees private topics.
 
 **What a switch does:** it copies the topic's row from the Topics tab into Settings (which both pipelines still read), then starts a run: `build` only (a few minutes, no YouTube quota) when the topic already has scores under the same rules, or the full `daily` run (collect, score, build) for a new topic or new rules. In GitHub mode that's a `workflow_dispatch` of [`pipeline.yml`](.github/workflows/pipeline.yml); in Apps Script mode, one-off triggers. The app shows Find videos → Score them → Build your feed as the run goes, and reloads the feed when it's done. Events are flushed before a switch, because each event is stamped with the topic showing at the time.
 
 The row of the topic you're watching always mirrors Settings, so edits made in the sheet are kept when you switch away. Videos and scores of other topics stay in storage, which is why switching back is quick.
 
-**Security notes:** every public function of an Apps Script web app can be called from the browser with `google.script.run`. The settings functions check the PIN first; Setup, Check setup and the key, PIN and GitHub prompts refuse to run outside the sheet's menu. The trigger handlers (`runCollect`, `runScore` and friends) can't tell a trigger from a browser call, so with `PIPELINE = github` they only explain that GitHub runs those steps.
+**Who can do what:** visitors (anyone with the link) watch public topics; for now their likes and skips are not kept, so they can't change your feed or Gemini's taste examples (per-viewer feeds come in [Phase 4](docs/phase4-plan.md)). Everything that changes a topic needs an admin session. Every sign-in step and every change is written to the **access_log** tab: time, who, what, the result and the browser's description of the device (Apps Script doesn't give a web app the visitor's IP address).
+
+**Security notes:** every public function of an Apps Script web app can be called from the browser with `google.script.run`. The settings functions check the admin session first; Setup, Check setup and the key, password and GitHub prompts refuse to run outside the sheet's menu; and the pipeline jobs and emails (`runCollect`, `runScore`, `checkPipelineHealth` and friends) only run for the menu, the script editor, or one of the project's own triggers, whose ID a browser can't know.
 
 ## Settings
 
@@ -211,8 +215,9 @@ apps-script/          Phase 1, and the web app + Settings for both phases
   Feed.gs             step 3: latest score ≥ MIN_SCORE → feed; step 4: doGet, getFeedPage, logEvents
   Learn.gs            step 5: viewer signals, channel boost, taste profile, nightly events load
   Index.html          the swipe page: scroll-snap cards, YouTube IFrame API player, event logging, settings panel
-  Topics.gs           Phase 3: Topics tab, app PIN, Gemini topic suggestions, switching + starting the pipeline run
-  Setup.gs            FocusFeed menu: Setup, Gemini key, app PIN, GitHub, Run … now, Open feed, Check setup, sandbox reminder
+  Topics.gs           Phase 3: Topics tab, public/private topics, Gemini topic suggestions, switching + starting the pipeline run
+  Admin.gs            Phase 4: admin sign-in (password + emailed code), sessions, access log
+  Setup.gs            FocusFeed menu: Setup, Gemini key, admin password, GitHub, Run … now, Open feed, Check setup, sandbox reminder
   Alerts.gs           daily pipeline check: emails you when a step failed or didn't run
 pipeline/             Phase 2 jobs (Python 3.11+): python -m focusfeed {check|setup|seed|collect|score|build|compare|adopt}
   src/focusfeed/      config (reads the Settings tab), rules, youtube, collect, gemini, score, store, build (runs dbt), compare
@@ -237,7 +242,8 @@ Schema changes are **additive only**: add columns at the end; Setup (Phase 1) an
 - **Phase 2 (done, November 2026):** Python + dbt on GitHub Actions for steps 1–3. Ran beside Phase 1 for four days, then took over on 18 November ([how it was checked](#validating-the-migration)).
 - **Monitoring (done):** a Data Studio dashboard on `pipeline_daily` and the feed: runs, failures and rows written per day, and the feed with Gemini's reasons.
 - **Airflow (December 2026):** the same pipeline as an Airflow DAG, run locally in Docker with service-account impersonation ([airflow/](airflow/README.md)).
-- **Phase 3 (done, December 2026):** change topics from the app instead of the sheet: saved topics, a PIN-protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan and design](docs/phase3-plan.md)).
+- **Phase 3 (done, December 2026):** change topics from the app instead of the sheet: saved topics, a protected settings screen, Gemini-suggested search phrases and rules, and a pipeline run started from the phone ([plan and design](docs/phase3-plan.md)).
+- **Phase 4 (in progress):** open the app to anyone with the link: admin sign-in and public/private topics (done), then per-viewer feeds, topic requests with a queue for the YouTube quota, and an email when a requested feed is ready ([plan](docs/phase4-plan.md)).
 - **Finishing touches (done, December 2026):** video stats history as a dbt snapshot (SCD2), a daily email when the pipeline failed or didn't run, viewing marts and a "Viewing" dashboard page, and a DAG integrity check in CI.
 - **Next:** for broad topics, a few Gemini-written multiple-choice questions that narrow the topic down before the first collect.
 

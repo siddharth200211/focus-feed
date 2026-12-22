@@ -1,8 +1,8 @@
 """A small Gemini API client that returns parsed JSON: the Python twin of apps-script/Gemini.gs.
 
 The key travels in a header, never in a URL. Rate limits (HTTP 429) are retried after the delay
-Gemini asks for, overloads (5xx) with backoff, and a used-up daily quota is reported at once so the
-caller can switch models instead of waiting.
+Gemini asks for, overloads (5xx) and requests that time out or drop with backoff, and a used-up
+daily quota is reported at once so the caller can switch models instead of waiting.
 """
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 # Least thinking first. Gemini 3+ models take thinkingLevel ("minimal" on Flash); 2.x models take
 # thinkingBudget 0. A model that rejects a step moves to the next one, remembered per model.
 THINKING_LADDER = [{"thinkingLevel": "minimal"}, {"thinkingLevel": "low"}, {"thinkingBudget": 0}, None]
+REQUEST_TIMEOUT = (15, 120)  # seconds to connect, seconds to wait for the answer
+# Requests that end without any HTTP answer: retried like an overload, never fatal on their own.
+NO_ANSWER = (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
 
 
 class GeminiError(Exception):
@@ -59,9 +62,19 @@ class Gemini:
         attempt = 0
         while True:
             attempt += 1
-            res = self.session.post(f"{GEMINI_URL}{requests.utils.quote(model, safe='')}:generateContent",
-                                    headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
-                                    data=json.dumps(body).encode("utf-8"), timeout=120)
+            try:
+                res = self.session.post(f"{GEMINI_URL}{requests.utils.quote(model, safe='')}:generateContent",
+                                        headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
+                                        data=json.dumps(body).encode("utf-8"), timeout=REQUEST_TIMEOUT)
+            except NO_ANSWER as e:
+                # A hung or dropped request never gets a status code. Treat it like an overload
+                # (HTTP 503): back off and retry, then let the caller switch models.
+                message = f"no answer from Gemini ({type(e).__name__})"
+                wait = 5 * 2 ** (attempt - 1)
+                if attempt >= max_attempts or self.clock() + wait > deadline:
+                    raise GeminiError("server", message) from None
+                self.sleep(wait)
+                continue
             code = res.status_code
             if code == 200:
                 out = parse_response(res.text)

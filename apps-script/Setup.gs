@@ -4,7 +4,7 @@
  *   FocusFeed → Setup                  Settings tab + data tabs, and BigQuery dataset/tables
  *                                      when STORAGE = bigquery. Safe to run again any time.
  *   FocusFeed → Set Gemini API key…    stores the key in Script Properties (never in the sheet)
- *   FocusFeed → Set app PIN…           turns on the settings screen in the web app (Topics.gs)
+ *   FocusFeed → Set admin password…    turns on admin sign-in in the web app (Admin.gs)
  *   FocusFeed → Connect GitHub…        lets the app start a pipeline run when you switch topics
  *   FocusFeed → Run collect now        pipeline step 1 on demand (it also runs daily)
  *   FocusFeed → Run score now          pipeline step 2 on demand (daily, an hour after collect)
@@ -20,8 +20,9 @@
  * (Phase 2) instead: Setup removes their triggers and the three "Run … now" items only explain that.
  *
  * The web app can call any public function in this project, so Setup and Check setup refuse to run
- * without the spreadsheet's menu. The trigger handlers can't tell a trigger from a web call; with
- * PIPELINE = github they only explain, and the settings screen itself is behind the app PIN.
+ * without the spreadsheet's menu, the pipeline jobs and emails run only for the menu, the editor or
+ * one of this project's own triggers (trustedCaller_), and the settings screen needs an admin
+ * session (Admin.gs).
  */
 const REMIND_DAYS_BEFORE_EXPIRY = 15; // sandbox tables live 60 days → reminder on day 45
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,7 +32,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('FocusFeed')
     .addItem('Setup', 'setup')
     .addItem('Set Gemini API key…', 'setGeminiApiKey')
-    .addItem('Set app PIN…', 'setAppPin')
+    .addItem('Set admin password…', 'setAdminPassword')
     .addItem('Connect GitHub…', 'connectGithub')
     .addSeparator()
     .addItem('Run collect now', 'runCollect')
@@ -91,7 +92,7 @@ function setupInner_() {
   if (createdTabs.length) out.push('✓ Tabs created: ' + createdTabs.join(', '));
   if (migratedTabs.length) out.push('✓ Columns added: ' + migratedTabs.join('; '));
   sheetsRemoveEmptyDefaultTab_(ss);
-  if (ensureTopicsTab_(ss, cfg).created) out.push('✓ Topics tab created (switch topics in the app: FocusFeed → Set app PIN…)');
+  if (ensureTopicsTab_(ss, cfg).created) out.push('✓ Topics tab created (switch topics in the app: FocusFeed → Set admin password…)');
 
   if (cfg.STORAGE === 'bigquery') {
     let bq;
@@ -250,9 +251,9 @@ function checkSetup() {
   try { appUrl = ScriptApp.getService().getUrl(); } catch (e) { /* not deployed */ }
   out.push(appUrl ? '✓ Web app deployed (FocusFeed → Open feed)' : '✗ Web app not deployed yet (Deploy → New deployment → Web app)');
   const props = PropertiesService.getScriptProperties();
-  out.push(props.getProperty(PIN_HASH_PROP)
-    ? '✓ App PIN set: switch topics from the settings button in the app'
-    : '· No app PIN: the settings screen in the app is off (FocusFeed → Set app PIN…)');
+  out.push(props.getProperty(ADMIN_PW_HASH_PROP)
+    ? `✓ Admin password set: sign in from the settings button in the app (codes go to ${currentUserEmail_()})`
+    : '· No admin password: nobody can change topics from the app (FocusFeed → Set admin password…)');
   if (github) {
     const repo = props.getProperty(GITHUB_REPO_PROP);
     out.push(repo && props.getProperty(GITHUB_TOKEN_PROP)
@@ -329,7 +330,8 @@ function expiryLine_(expiry) {
 }
 
 /** Time-driven, fires once ~15 days before the earliest table expiry. */
-function sendExpiryReminder() {
+function sendExpiryReminder(e) {
+  if (!trustedCaller_(e)) return refused_('sendExpiryReminder');
   deleteTriggersFor_('sendExpiryReminder');
   const expiryMs = Number(PropertiesService.getScriptProperties().getProperty('BQ_EARLIEST_EXPIRY'));
   if (!expiryMs) return;
@@ -359,6 +361,32 @@ function warnIfSandboxExpiring_() {
 
 function ui_() {
   try { return SpreadsheetApp.getUi(); } catch (e) { return null; } // null when run from the editor or a trigger
+}
+
+/**
+ * Pipeline jobs and emails run from the menu, the script editor, or one of this project's own
+ * triggers, never from the web app: any public function can be called there with google.script.run.
+ * A trigger passes an event with its triggerUid, which has to match one of this project's
+ * triggers (a web caller can't know one). The editor runs as the owner.
+ */
+function trustedCaller_(e) {
+  if (e && e.triggerUid) {
+    try {
+      if (ScriptApp.getProjectTriggers().some(t => String(t.getUniqueId()) === String(e.triggerUid))) return true;
+    } catch (err) { /* fall through */ }
+  }
+  if (ui_()) return true;
+  try {
+    const owner = Session.getEffectiveUser().getEmail();
+    return !!owner && Session.getActiveUser().getEmail() === owner;
+  } catch (err) {
+    return false;
+  }
+}
+
+function refused_(fn) {
+  console.warn(`${fn}: refused, not called from the menu, the editor or a trigger`);
+  return { refused: true };
 }
 
 function tell_(title, lines) {

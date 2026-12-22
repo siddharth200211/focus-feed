@@ -3,9 +3,11 @@ from datetime import datetime, timezone
 
 import pytest
 
+import requests
+
 from conftest import FakeStore
 from focusfeed import score
-from focusfeed.gemini import GeminiError
+from focusfeed.gemini import Gemini, GeminiError
 from focusfeed.rules import prompt_version
 
 NOW = datetime(2026, 11, 14, 9, 15, tzinfo=timezone.utc)
@@ -106,6 +108,33 @@ def test_overloaded_main_model_hands_over_to_the_fallback(cfg):
     assert len(store.rows["scored_videos"]) == 60 and store.runs[0]["rows_in"] == 60
     assert any("main overloaded" in n and "switched to backup" in n for n in s["notes"])
     assert s["models_used"] == ["main-001", "backup-001"]
+
+
+class HangingSession:
+    """A real Gemini client's HTTP session: the main model never answers, the backup scores 8."""
+
+    def __init__(self):
+        self.models = []
+
+    def post(self, url, headers, data, timeout):
+        model = url.rsplit("/", 1)[1].split(":")[0]
+        self.models.append(model)
+        if model == "main":
+            raise requests.exceptions.ReadTimeout("HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out.")
+        items = __import__("json").loads(__import__("json").loads(data)["contents"][0]["parts"][0]["text"])
+        text = __import__("json").dumps([{"id": x["id"], "score": 8, "reason": "good"} for x in items])
+        body = {"candidates": [{"content": {"parts": [{"text": text}]}}], "modelVersion": "backup-001"}
+        return type("R", (), {"status_code": 200, "text": __import__("json").dumps(body)})()
+
+
+def test_a_hung_gemini_request_switches_models_instead_of_failing_the_run(cfg):
+    """21 Dec 2026: a read timeout escaped the retry loop and stopped the Score step."""
+    store, clock, http = ScoreStore(60), Clock(), HangingSession()
+    gem = Gemini("key", session=http, sleep=clock.sleep, clock=clock)
+    s, _ = run(cfg, store, gem, clock=clock)
+    assert store.runs[0]["status"] == "ok" and len(store.rows["scored_videos"]) == 60
+    assert http.models[:2] == ["main", "main"] and set(http.models[2:]) == {"backup"}
+    assert any("main overloaded (no answer from Gemini (ReadTimeout))" in n and "switched to backup" in n for n in s["notes"])
 
 
 def test_every_model_out_of_daily_quota_stops_cleanly(cfg):

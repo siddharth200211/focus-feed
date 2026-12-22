@@ -68,7 +68,8 @@ function tasteProfile_(cfg, ss) {
 
 /* ---------- 3. nightly events load (BigQuery storage) ---------- */
 
-function runLoadEvents() {
+function runLoadEvents(e) {
+  if (!trustedCaller_(e)) return refused_('runLoadEvents');
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return tell_('FocusFeed', 'Another FocusFeed job is running. Try again in a few minutes.');
   let run;

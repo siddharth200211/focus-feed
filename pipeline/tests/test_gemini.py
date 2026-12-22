@@ -2,6 +2,7 @@
 import json
 
 import pytest
+import requests
 
 from focusfeed.gemini import Gemini, GeminiError
 
@@ -21,8 +22,11 @@ class Session:
         self.responses, self.posts, self.gets = list(responses), [], []
 
     def post(self, url, headers, data, timeout):
-        self.posts.append({"url": url, "headers": headers, "body": json.loads(data)})
-        return self.responses.pop(0)
+        self.posts.append({"url": url, "headers": headers, "body": json.loads(data), "timeout": timeout})
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
 
     def get(self, url, headers, timeout):
         self.gets.append(url)
@@ -115,6 +119,33 @@ def test_no_wait_past_the_deadline():
     with pytest.raises(GeminiError, match="busy"):
         call(g, deadline=3)
     assert c.slept == []
+
+
+def test_a_hung_request_is_retried_like_an_overload():
+    hang = requests.exceptions.ReadTimeout("HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out.")
+    g, s, c = client(hang, resp(200, OK))
+    assert call(g)["data"][0]["score"] == 9
+    assert c.slept == [5] and len(s.posts) == 2
+    assert s.posts[0]["timeout"] == (15, 120), "connect quickly, give the answer up to two minutes"
+
+
+@pytest.mark.parametrize("exc", [requests.exceptions.ReadTimeout("Read timed out."),
+                                 requests.exceptions.ConnectionError("Connection reset by peer"),
+                                 requests.exceptions.ChunkedEncodingError("Connection broken")])
+def test_no_answer_at_all_ends_as_a_server_error_the_caller_can_handle(exc):
+    g, s, c = client(exc, exc)
+    with pytest.raises(GeminiError) as e:
+        call(g, max_attempts=2)
+    assert e.value.kind == "server" and str(e.value).startswith("no answer from Gemini (")
+    assert c.slept == [5] and len(s.posts) == 2
+    assert "AIza" not in str(e.value)
+
+
+def test_no_retry_after_a_timeout_past_the_deadline():
+    g, s, c = client(requests.exceptions.ReadTimeout("Read timed out."))
+    with pytest.raises(GeminiError) as e:
+        call(g, deadline=3)
+    assert e.value.kind == "server" and c.slept == [] and len(s.posts) == 1
 
 
 @pytest.mark.parametrize("code,kind", [(404, "not_found"), (400, "request"), (403, "request")])

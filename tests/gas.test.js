@@ -15,6 +15,8 @@ const DAY = 24 * 60 * 60 * 1000;
 // Apps Script's HtmlOutput.addMetaTag only accepts these names.
 const ALLOWED_META = ['apple-mobile-web-app-capable', 'google-site-verification', 'mobile-web-app-capable', 'viewport'];
 
+const ADMIN_PASSWORD = 'correct horse battery';
+
 /* ---------- fakes ---------- */
 
 class Range {
@@ -319,7 +321,7 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
     SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, getUi: () => ui, newDataValidation: validation, flush() { } },
     PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k in props ? props[k] : null), getProperties: () => Object.assign({}, props), setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() { } }) },
-    Session: { getEffectiveUser: () => ({ getEmail: () => 'me@example.com' }), getScriptTimeZone: () => 'Asia/Kolkata' },
+    Session: { getEffectiveUser: () => ({ getEmail: () => 'me@example.com' }), getActiveUser: () => ({ getEmail: () => 'me@example.com' }), getScriptTimeZone: () => 'Asia/Kolkata' },
     Utilities: {
       formatDate: (d, tz, f) => formatUtc(d, f), newBlob: (text) => ({ text, getDataAsString: () => text }), sleep: ms => sleeps.push(ms), getUuid: () => require('crypto').randomUUID(),
       DigestAlgorithm: { SHA_256: 'SHA_256' }, Charset: { UTF_8: 'UTF_8' },
@@ -335,7 +337,7 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
       getService: () => ({ getUrl: () => webAppUrl.value }),
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger: t => triggers.splice(triggers.indexOf(t), 1),
-      newTrigger: fn => { const t = { fn, getHandlerFunction: () => fn }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
+      newTrigger: fn => { const uid = String(1e9 + triggers.length + Math.floor(Math.random() * 1e6)); const t = { fn, uid, getHandlerFunction: () => fn, getUniqueId: () => uid }; const b = { timeBased: () => b, at: d => (t.at = d, b), everyDays: n => (t.everyDays = n, b), atHour: h => (t.atHour = h, b), after: ms => (t.after = ms, b), create: () => (triggers.push(t), t) }; return b; },
     },
     HtmlService: {
       createHtmlOutputFromFile: name => { const o = { name, meta: {}, setTitle: t => (o.title = t, o), setFaviconUrl: u => (o.favicon = u, o), addMetaTag: (k, v) => { assert.ok(ALLOWED_META.includes(k), `Apps Script rejects meta tag ${k}`); o.meta[k] = v; return o; }, getContent: () => fs.readFileSync(path.join(DIR, name + '.html'), 'utf8') }; return o; },
@@ -348,6 +350,19 @@ function load({ bq = fakeBigQuery(), yt = fakeYouTube(), prompts = [], fetch } =
   g.UrlFetchApp.fetch = ((inner) => (url, opts) => { const r = inner(url, opts); return { getResponseCode: () => r.code, getContentText: () => r.body }; })(g.UrlFetchApp.fetch);
   vm.createContext(g);
   FILES.forEach(f => vm.runInContext(fs.readFileSync(path.join(DIR, f), 'utf8'), g, { filename: f }));
+  // An admin session for tests that act as the owner: password, then the code from the email.
+  // The sign-in email is taken back out of `mails` so mail assertions only see the pipeline's own.
+  g.__admin = () => {
+    if (!g.__adminToken || !vm.runInContext(`isAdmin_(${JSON.stringify(g.__adminToken)})`, g)) {
+      if (!props.ADMIN_PW_HASH) vm.runInContext(`storeAdminPassword_(${JSON.stringify(ADMIN_PASSWORD)})`, g);
+      const c = vm.runInContext(`adminSignIn({ password: ${JSON.stringify(ADMIN_PASSWORD)}, device: 'test runner' })`, g);
+      const code = mails.pop().subject.match(/(\d{6})$/)[1];
+      delete cache.ADMIN_CODES_SENT; // tests sign in far more often than 5 times an hour
+      g.__adminToken = vm.runInContext(`adminVerifyCode({ challenge: ${JSON.stringify(c.challenge)}, code: '${code}', device: 'test runner' })`, g).token;
+    }
+    return g.__adminToken;
+  };
+  g.__log = events => vm.runInContext('logEvents', g)({ token: g.__admin(), events });
   // Values from the sandbox have the sandbox's Array/Object prototypes; clone them so
   // deepStrictEqual compares structure only.
   const run = expr => { const v = vm.runInContext(expr, g); return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; };
@@ -393,7 +408,7 @@ test('manifest: advanced services, scopes and an anonymous web app', () => {
 test('onOpen adds the FocusFeed menu', () => {
   const env = load();
   env.run('onOpen()');
-  assert.deepEqual(env.ui.menu, ['setup', 'setGeminiApiKey', 'setAppPin', 'connectGithub', 'runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'openFeed', 'checkSetup']);
+  assert.deepEqual(env.ui.menu, ['setup', 'setGeminiApiKey', 'setAdminPassword', 'connectGithub', 'runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'openFeed', 'checkSetup']);
 });
 
 test('first Setup (sheets): asks for the topic, builds Settings + data tabs, removes empty Sheet1', () => {
@@ -1259,21 +1274,21 @@ function feedEnv(storage = 'bigquery') {
 
 test('getFeedPage (bigquery): 50 at a time, best first, skipping what this session loaded', () => {
   const env = feedEnv();
-  const p1 = env.run('getFeedPage({ seed: "abc" })');
+  const p1 = env.run('getFeedPage({ token: __admin(), seed: "abc" })');
   assert.equal(p1.topic, 'TOEFL');
   assert.equal(p1.videos.length, Math.min(50, env.bq.rows.feed.length));
   assert.equal(p1.more, env.bq.rows.feed.length > 50);
   const scores = p1.videos.map(v => v.score);
   assert.deepEqual(scores, scores.slice().sort((a, b) => b - a), 'best first');
   assert.deepEqual(Object.keys(p1.videos[0]).sort(), ['boosted', 'channel', 'id', 'liked', 'reason', 'score', 'seconds', 'title']);
-  const p2 = env.run(`getFeedPage({ seed: "abc", exclude: ${JSON.stringify(p1.videos.map(v => v.id))} })`);
+  const p2 = env.run(`getFeedPage({ token: __admin(), seed: "abc", exclude: ${JSON.stringify(p1.videos.map(v => v.id))} })`);
   assert.ok(p2.videos.every(v => !p1.videos.some(x => x.id === v.id)), 'no repeats in a session');
 });
 
 test('logEvents: valid events land in the events tab; junk is dropped', () => {
   const env = feedEnv();
   const now = new Date().toISOString();
-  const n = env.run(`logEvents([
+  const n = env.run(`__log([
     { video_id: 'abcdefghijk', event_type: 'watch', watch_ms: 12345.6, position: 0, session_id: 'sess123456', at: '${now}' },
     { video_id: 'abcdefghijl', event_type: 'skip', watch_ms: -5, position: 1, session_id: 'sess123456', at: '1999-01-01T00:00:00Z' },
     { video_id: 'bad id', event_type: 'watch' },
@@ -1291,19 +1306,19 @@ test('logEvents: valid events land in the events tab; junk is dropped', () => {
 
 test('getFeedPage hides videos watched or skipped recently, unless includeSeen', () => {
   const env = feedEnv();
-  const all = env.run('getFeedPage({ seed: "s" })').videos;
+  const all = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos;
   const seen = all.slice(0, 3).map((v, i) => ({ video_id: v.id, event_type: i ? 'skip' : 'watch', watch_ms: 5000, position: i, session_id: 'sess123456', at: new Date().toISOString() }));
-  env.run(`logEvents(${JSON.stringify(seen)})`);
-  const after = env.run('getFeedPage({ seed: "s" })').videos.map(v => v.id);
+  env.run(`__log(${JSON.stringify(seen)})`);
+  const after = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.map(v => v.id);
   assert.ok(seen.every(e => !after.includes(e.video_id)));
   env.setSetting('FEED_PAGE_SIZE', 200); // skips also lower their channel a little, so look past the top 50
-  const again = env.run('getFeedPage({ seed: "s", includeSeen: true })').videos.map(v => v.id);
+  const again = env.run('getFeedPage({ token: __admin(), seed: "s", includeSeen: true })').videos.map(v => v.id);
   assert.ok(seen.every(e => again.includes(e.video_id)));
 });
 
 test('getFeedPage (sheets) reads the feed tab', () => {
   const env = feedEnv('sheets');
-  const page = env.run('getFeedPage({ seed: "z" })');
+  const page = env.run('getFeedPage({ token: __admin(), seed: "z" })');
   assert.ok(page.videos.length > 0 && page.videos.every(v => v.score >= 7));
   const scores = page.videos.map(v => v.score);
   assert.deepEqual(scores, scores.slice().sort((a, b) => b - a));
@@ -1333,33 +1348,33 @@ test('checkSetup reports the last feed build and whether the web app is deployed
 /* ---------- like / dislike ---------- */
 
 function signal(env, id, type) {
-  return env.run(`logEvents([{ video_id: '${id}', event_type: '${type}', watch_ms: 2000, position: 0, session_id: 'sess123456', at: new Date().toISOString() }])`);
+  return env.run(`__log([{ video_id: '${id}', event_type: '${type}', watch_ms: 2000, position: 0, session_id: 'sess123456', at: new Date().toISOString() }])`);
 }
 
 for (const storage of ['bigquery', 'sheets']) {
   test(`like/dislike (${storage}): a disliked video never comes back; undo restores it`, () => {
     const env = feedEnv(storage);
-    const first = env.run('getFeedPage({ seed: "s" })').videos;
+    const first = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos;
     const gone = first[0].id;
     assert.equal(signal(env, gone, 'dislike'), 1);
-    assert.ok(!env.run('getFeedPage({ seed: "s" })').videos.some(v => v.id === gone));
-    assert.ok(!env.run('getFeedPage({ seed: "s", includeSeen: true })').videos.some(v => v.id === gone), 'not even on replay');
+    assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === gone));
+    assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "s", includeSeen: true })').videos.some(v => v.id === gone), 'not even on replay');
     signal(env, gone, 'undislike');
-    assert.ok(env.run('getFeedPage({ seed: "s" })').videos.some(v => v.id === gone), 'undo brings it back');
+    assert.ok(env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === gone), 'undo brings it back');
   });
 
   test(`like/dislike (${storage}): liked videos come first on replay and say so; unlike reverts`, () => {
     const env = feedEnv(storage);
-    const all = env.run('getFeedPage({ seed: "s" })').videos;
+    const all = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos;
     const fav = all[all.length - 1].id; // the lowest-ranked one on the page
     signal(env, fav, 'like');
     signal(env, fav, 'watch');
-    assert.ok(!env.run('getFeedPage({ seed: "s" })').videos.some(v => v.id === fav), 'watched: hidden for now');
-    const replay = env.run('getFeedPage({ seed: "s", includeSeen: true })').videos;
+    assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === fav), 'watched: hidden for now');
+    const replay = env.run('getFeedPage({ token: __admin(), seed: "s", includeSeen: true })').videos;
     assert.equal(replay[0].id, fav, 'liked first on replay');
     assert.equal(replay[0].liked, true);
     signal(env, fav, 'unlike');
-    const again = env.run('getFeedPage({ seed: "s", includeSeen: true })').videos;
+    const again = env.run('getFeedPage({ token: __admin(), seed: "s", includeSeen: true })').videos;
     assert.notEqual(again[0].id, fav);
     assert.equal(again.find(v => v.id === fav).liked, false);
   });
@@ -1367,20 +1382,20 @@ for (const storage of ['bigquery', 'sheets']) {
 
 test('like/dislike: the latest signal wins regardless of the order rows were written', () => {
   const env = feedEnv();
-  const id = env.run('getFeedPage({ seed: "s" })').videos[0].id;
+  const id = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos[0].id;
   const t = ms => new Date(Date.now() - ms).toISOString();
-  env.run(`logEvents([
+  env.run(`__log([
     { video_id: '${id}', event_type: 'undislike', session_id: 'sess123456', at: '${t(1000)}' },
     { video_id: '${id}', event_type: 'dislike', session_id: 'sess123456', at: '${t(5000)}' },
   ])`);
-  assert.ok(env.run('getFeedPage({ seed: "s" })').videos.some(v => v.id === id), 'undislike was later');
+  assert.ok(env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === id), 'undislike was later');
 });
 
 /* ---------- Learn (step 5) ---------- */
 
 function signalsFor(env, events) {
   const now = Date.now();
-  env.run(`logEvents(${JSON.stringify(events.map(([id, type], i) => ({ video_id: id, event_type: type, watch_ms: 9000, position: i, session_id: 'sess123456', at: new Date(now - (events.length - i) * 1000).toISOString() })))})`);
+  env.run(`__log(${JSON.stringify(events.map(([id, type], i) => ({ video_id: id, event_type: type, watch_ms: 9000, position: i, session_id: 'sess123456', at: new Date(now - (events.length - i) * 1000).toISOString() })))})`);
 }
 
 test('learn: liking a channel lifts its other videos; disliking one lowers them', () => {
@@ -1391,9 +1406,9 @@ test('learn: liking a channel lifts its other videos; disliking one lowers them'
   const channels = [...new Set(feed.map(v => v.channel_title))];
   const [fav, meh] = channels;
   const avgRank = (page, c) => { const idx = page.map((v, i) => (v.channel === c ? i : -1)).filter(i => i >= 0); return idx.reduce((a, b) => a + b, 0) / idx.length; };
-  const before = env.run('getFeedPage({ seed: "s" })').videos;
+  const before = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos;
   signalsFor(env, [[chan(fav)[0].video_id, 'like'], [chan(fav)[1].video_id, 'like'], [chan(meh)[0].video_id, 'dislike']]);
-  const after = env.run('getFeedPage({ seed: "s" })').videos;
+  const after = env.run('getFeedPage({ token: __admin(), seed: "s" })').videos;
   assert.ok(avgRank(after, fav) < avgRank(before, fav), 'liked channel moves up');
   assert.ok(avgRank(after, meh) > avgRank(before, meh), 'disliked channel moves down');
   assert.ok(after.filter(v => v.channel === fav).every(v => v.boosted), 'marked as boosted');
@@ -1456,7 +1471,7 @@ test('learn: nightly load copies new events to BigQuery once and stamps them', (
   const log = env.bq.rows.pipeline_runs.filter(r => r.step === 'load_events');
   assert.deepEqual(log.map(r => r.rows_out), [3, 0, 1]);
   // the live feed still reads the tab, so the dislike still works after loading
-  assert.ok(!env.run('getFeedPage({ seed: "s" })').videos.some(v => v.id === ids[0]));
+  assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "s" })').videos.some(v => v.id === ids[0]));
 });
 
 test('learn: Setup schedules the nightly load only with BigQuery storage', () => {
@@ -1684,7 +1699,7 @@ test('handover: PIPELINE = github turns off collect and score here, keeps the we
     assert.match(env.lastAlert().msg, /runs in GitHub Actions now \(PIPELINE = github in Settings\), so nothing ran here/, call);
   });
   assert.equal(env.bq.calls.length, jobs, 'no BigQuery calls from the turned-off steps');
-  const page = env.run('getFeedPage({ seed: "abc" })');
+  const page = env.run('getFeedPage({ token: __admin(), seed: "abc" })');
   assert.ok(page.videos.length > 0, 'the web app still serves the feed');
 });
 
@@ -1714,7 +1729,6 @@ test('handover: switching back to apps_script and running Setup brings the daily
 
 /* ---------- Phase 3: saved topics and the settings screen ---------- */
 
-const PIN = '2468';
 const TOKEN = 'github_pat_test';
 const SQL_TOPIC = {
   TOPIC: 'SQL window functions',
@@ -1749,7 +1763,7 @@ function fakeGitHub(gh, url, opts) {
   return { code: 404, body: '{"message":"Not Found"}' };
 }
 
-/** TOEFL collected and scored, then (by default) handed to GitHub Actions with GitHub connected and a PIN set. */
+/** TOEFL collected and scored, then (by default) handed to GitHub Actions with GitHub connected and an admin signed in. */
 function topicsEnv({ pipeline = 'github', github = true, storage = 'bigquery', suggestion } = {}) {
   const gh = { calls: [], dispatches: [], runs: [], steps: {} };
   const suggest = { calls: [], answer: suggestion };
@@ -1763,7 +1777,7 @@ function topicsEnv({ pipeline = 'github', github = true, storage = 'bigquery', s
     }
     return gem.fetch(url, opts);
   };
-  const prompts = storage === 'bigquery' ? [] : ['TOEFL']; // kept by reference: tests push PINs and tokens later
+  const prompts = storage === 'bigquery' ? [] : ['TOEFL']; // kept by reference: tests push passwords and tokens later
   const env = storage === 'bigquery' ? bigQueryEnv({ fetch, prompts }) : load({ prompts, fetch });
   gem = fakeGemini({ env });
   Object.assign(env, { gem, gh, suggest });
@@ -1776,10 +1790,10 @@ function topicsEnv({ pipeline = 'github', github = true, storage = 'bigquery', s
     env.run('setup()');
   }
   if (github) Object.assign(env.props, { GITHUB_REPO: 'me/focus-feed', GITHUB_TOKEN: TOKEN });
-  prompts.push(PIN);
-  env.run('setAppPin()');
+  env.admin = () => env.run('__admin()');
+  env.admin();
   env.alerts.length = 0;
-  env.call = (fn, req) => env.run(`${fn}(${JSON.stringify(Object.assign({ pin: PIN }, req || {}))})`);
+  env.call = (fn, req) => env.run(`${fn}(${JSON.stringify(Object.assign({ token: env.admin(), device: 'Pixel test' }, req || {}))})`);
   env.topicsTab = () => env.book.getSheetByName('Topics');
   return env;
 }
@@ -1802,24 +1816,102 @@ test('topics: Setup adds a Topics tab that mirrors the topic showing now', () =>
   assert.equal(page.topics[0].active, true);
 });
 
-test('topics: the PIN is stored as a salted hash and 5 wrong tries lock the screen for 15 minutes', () => {
+/** Signs in as a test would from the page: password, then the code from the newest email. */
+function signIn(env, password = ADMIN_PASSWORD) {
+  const c = env.run(`adminSignIn(${JSON.stringify({ password, device: 'Pixel test' })})`);
+  const mail = env.mails.at(-1);
+  const code = mail.subject.match(/(\d{6})$/)[1];
+  return { c, mail, code, verify: (x = code) => env.run(`adminVerifyCode(${JSON.stringify({ challenge: c.challenge, code: x, device: 'Pixel test' })})`) };
+}
+
+test('admin: password, then a 6-digit code emailed to the owner, then a 30-day session; only hashes are stored', () => {
   const env = topicsEnv();
-  assert.match(env.props.APP_PIN_HASH, /^[0-9a-f]{64}$/);
-  assert.ok(env.props.APP_PIN_SALT && !JSON.stringify(env.props).includes(`"${PIN}"`), 'the PIN itself is never stored');
-  assert.equal(env.call('getSettingsPage').active, 'TOEFL');
-  assert.throws(() => env.run('getSettingsPage({})'), /Wrong PIN\. 4 tries left/);
-  ['1111', '2222', '3333'].forEach(pin => assert.throws(() => env.call('getSettingsPage', { pin }), /Wrong PIN/));
-  assert.throws(() => env.call('getSettingsPage', { pin: '4444' }), /Too many wrong PINs/);
-  assert.throws(() => env.call('getSettingsPage'), /Too many wrong PINs/, 'even the right PIN waits out the lock');
-  assert.equal(env.cacheTtl.APP_PIN_FAILS, 900);
-  delete env.cache.APP_PIN_FAILS; // 15 minutes later
-  assert.equal(env.call('getSettingsPage').active, 'TOEFL');
-  env.prompts.push('12ab');
-  env.run('setAppPin()');
-  assert.match(env.lastAlert().msg, /Use 4 to 12 digits/);
+  env.mails.length = 0;
+  const s = signIn(env);
+  assert.equal(s.mail.to, 'me@example.com');
+  assert.match(s.mail.body, new RegExp(`Your FocusFeed admin sign-in code is ${s.code}\\.`));
+  assert.match(s.mail.body, /Pixel test/);
+  assert.deepEqual([s.c.sentTo, s.c.minutes], ['m…@example.com', 10]);
+  const session = s.verify();
+  assert.match(session.token, /^[0-9a-f]{64}$/);
+  assert.equal(session.days, 30);
+  assert.ok(Math.abs(Date.parse(session.expires) - Date.now() - 30 * 86400e3) < 60e3);
+  assert.equal(env.run(`getSettingsPage({ token: '${session.token}' })`).active, 'TOEFL');
+  const stored = JSON.stringify(env.props) + JSON.stringify(env.cache);
+  [ADMIN_PASSWORD, session.token, s.code].forEach(secret => assert.ok(!stored.includes(secret), 'never stored in plain text'));
+  assert.match(env.props.ADMIN_PW_HASH, /^[0-9a-f]{64}$/);
+  assert.throws(() => s.verify(), /This code has expired/, 'a code works once');
+  // the session ends after 30 days
+  const all = JSON.parse(env.props.ADMIN_SESSIONS);
+  Object.values(all).forEach(x => { x.exp = Date.now() - 1; });
+  env.props.ADMIN_SESSIONS = JSON.stringify(all);
+  assert.throws(() => env.run(`getSettingsPage({ token: '${session.token}' })`), /Sign in again as admin/);
+});
+
+test('admin: 5 wrong passwords lock sign-in for 15 minutes; 5 wrong codes end the code; at most 5 codes an hour', () => {
+  const env = topicsEnv();
+  env.mails.length = 0;
+  const wrong = () => env.run(`adminSignIn({ password: 'nope', device: 'x' })`);
+  assert.throws(wrong, /Wrong password\. 4 tries left/);
+  [3, 2, 1].forEach(() => assert.throws(wrong, /Wrong password/));
+  assert.throws(wrong, /Too many wrong passwords/);
+  assert.throws(() => signIn(env), /Too many wrong passwords/, 'even the right password waits out the lock');
+  assert.equal(env.cacheTtl.ADMIN_PW_FAILS, 900);
+  assert.equal(env.mails.length, 0, 'no code without the password');
+  delete env.cache.ADMIN_PW_FAILS; // 15 minutes later
+
+  const s = signIn(env);
+  const other = s.code === '000000' ? '111111' : '000000';
+  assert.throws(() => s.verify(other), /Wrong code\. 4 tries left/);
+  [3, 2, 1].forEach(() => assert.throws(() => s.verify(other), /Wrong code/));
+  assert.throws(() => s.verify(other), /Too many wrong codes/);
+  assert.throws(() => s.verify(), /This code has expired/, 'the right code no longer works either');
+  assert.throws(() => s.verify('12345'), /This code has expired/);
+
+  delete env.cache.ADMIN_CODES_SENT;
+  for (let i = 0; i < 5; i++) signIn(env);
+  assert.throws(() => signIn(env), /Too many codes were sent in the last hour/);
+});
+
+test('admin: a new password (or none) signs out every device; Set admin password checks the length', () => {
+  const env = topicsEnv();
+  const token = env.admin();
+  env.prompts.push('short');
+  env.run('setAdminPassword()');
+  assert.match(env.lastAlert().msg, /at least 10 characters/);
+  assert.equal(env.run(`getSettingsPage({ token: '${token}' })`).active, 'TOEFL', 'nothing changed');
+  env.prompts.push('a brand new password');
+  env.run('setAdminPassword()');
+  assert.match(env.lastAlert().msg, /Admin password saved ✓ Every device is signed out/);
+  assert.throws(() => env.run(`getSettingsPage({ token: '${token}' })`), /Sign in again as admin/);
+  assert.throws(() => signIn(env), /Wrong password/, 'the old password is gone');
+  assert.match(signIn(env, 'a brand new password').verify().token, /^[0-9a-f]{64}$/);
   env.prompts.push('');
-  env.run('setAppPin()');
-  assert.throws(() => env.call('getSettingsPage'), /settings screen is off/);
+  env.run('setAdminPassword()');
+  assert.throws(() => signIn(env, 'a brand new password'), /Admin sign-in is off/);
+  assert.throws(() => env.run('getSettingsPage({})'), /Admin sign-in is off/);
+  assert.equal(env.props.APP_PIN_HASH, undefined, 'the old PIN is cleared too');
+});
+
+test('admin: sign-out ends that session only; every step and change lands in the access log', () => {
+  const env = topicsEnv();
+  const a = signIn(env).verify().token;
+  const b = env.admin();
+  env.run(`adminSignOut({ token: '${a}', device: 'Pixel test' })`);
+  assert.throws(() => env.run(`getSettingsPage({ token: '${a}' })`), /Sign in again as admin/);
+  assert.equal(env.run(`getSettingsPage({ token: '${b}' })`).active, 'TOEFL');
+  assert.throws(() => env.run(`adminSignIn({ password: 'nope', device: 'Evil browser' })`), /Wrong password/);
+  env.call('saveTopic', { topic: Object.assign({}, SQL_TOPIC, { visibility: 'public' }) });
+  env.call('deleteTopic', { topic: 'SQL window functions' });
+  const log = env.book.getSheetByName('access_log');
+  assert.deepEqual(log.header(), ['at', 'who', 'action', 'result', 'device']);
+  const rows = log.rows().map(r => [r[2], r[3], r[4]]);
+  ['code sent', 'signed in', 'signed out'].forEach(a2 => assert.ok(rows.some(r => r[0] === a2 && r[1] === 'ok'), a2));
+  assert.ok(rows.some(r => r[0] === 'password' && r[1] === 'wrong' && r[2] === 'Evil browser'));
+  assert.ok(rows.some(r => r[0] === 'added topic "SQL window functions" (public)' && r[2] === 'Pixel test'));
+  assert.ok(rows.some(r => r[0] === 'deleted topic "SQL window functions"'));
+  assert.ok(log.rows().every(r => Date.parse(r[0])));
+  assert.ok(!JSON.stringify(log.rows()).includes(ADMIN_PASSWORD), 'no secrets in the log');
 });
 
 test('topics: a topic is checked like the Settings tab, and nothing is written when it fails', () => {
@@ -1906,7 +1998,7 @@ test('topics (apps_script pipeline): a switch runs collect, then score, as one-o
   env.run('topicScore()');
   assert.deepEqual(status(), { state: 'done', step: 'build' });
   assert.ok(env.bq.rows.feed.length > 0 && env.bq.rows.feed.every(v => v.topic === 'SQL window functions'));
-  assert.ok(env.run('getFeedPage({ seed: "x" })').videos.length > 0, 'the app shows the new feed');
+  assert.ok(env.run('getFeedPage({ token: __admin(), seed: "x" })').videos.length > 0, 'the app shows the new feed');
 
   const back = env.call('applyTopic', { topic: 'TOEFL' });
   assert.equal(back.command, 'build');
@@ -1952,13 +2044,13 @@ test('topics: Gemini suggests a topic, phrases and rules; the answer is tidied b
   assert.deepEqual(sent.generationConfig.responseSchema, env.run('TOPIC_SUGGEST_SCHEMA'));
   assert.equal(env.topicsTab().rows().length, 1, 'a suggestion saves nothing');
   assert.throws(() => env.call('suggestTopic', { description: 'ab' }), /Describe what you want to learn/);
-  assert.throws(() => env.run('suggestTopic({ description: "SQL" })'), /Wrong PIN/);
+  assert.throws(() => env.run('suggestTopic({ description: "SQL" })'), /Sign in again as admin/);
 });
 
-test('topics: Connect GitHub checks the token before saving it; Check setup reports the PIN and GitHub', () => {
+test('topics: Connect GitHub checks the token before saving it; Check setup reports admin sign-in and GitHub', () => {
   const env = topicsEnv({ github: false });
   env.run('checkSetup()');
-  assert.match(env.lastAlert().msg, /✓ App PIN set/);
+  assert.match(env.lastAlert().msg, /✓ Admin password set: sign in from the settings button in the app \(codes go to me@example\.com\)/);
   assert.match(env.lastAlert().msg, /· GitHub not connected: a topic switch waits for the next daily run/);
   env.gh.reject = 401;
   env.prompts.push('me/focus-feed', 'github_pat_wrong');
@@ -1982,23 +2074,105 @@ test('topics: Connect GitHub checks the token before saving it; Check setup repo
 test('menu-only functions refuse to run without the spreadsheet (e.g. called from the web app)', () => {
   const env = topicsEnv();
   env.g.SpreadsheetApp.getUi = () => { throw new Error('Cannot call SpreadsheetApp.getUi() from this context.'); };
-  ['setup', 'checkSetup', 'setAppPin', 'connectGithub', 'setGeminiApiKey']
+  ['setup', 'checkSetup', 'setAdminPassword', 'connectGithub', 'setGeminiApiKey']
     .forEach(fn => assert.throws(() => env.run(`${fn}()`), /Run this from the FocusFeed menu/, fn));
 });
 
-test('web app: the settings panel only calls functions that check the PIN', () => {
+test('web app: the settings panel only calls functions that need an admin session', () => {
   const env = topicsEnv();
   const html = fs.readFileSync(path.join(DIR, 'Index.html'), 'utf8');
   assert.match(html, /id="gear"/);
   assert.match(html, /id="panel" role="dialog" aria-modal="true"/);
   const calls = [...html.matchAll(/(?:guarded|startRun)\('(\w+)'/g)].map(m => m[1]);
   assert.deepEqual([...new Set(calls)].sort(), ['applyTopic', 'collectNow', 'deleteTopic', 'getRunStatus', 'getSettingsPage', 'saveTopic', 'suggestTopic']);
+  const fake = 'f'.repeat(64);
   calls.forEach(fn => {
-    delete env.cache.APP_PIN_FAILS;
-    assert.throws(() => env.run(`${fn}({ pin: '0000', topic: 'TOEFL', since: new Date().toISOString(), description: 'SQL joins' })`), /Wrong PIN/, fn);
+    [undefined, fake, 'not a token'].forEach(token => {
+      assert.throws(() => env.run(`${fn}(${JSON.stringify({ token, topic: 'TOEFL', since: new Date().toISOString(), description: 'SQL joins' })})`), /Sign in again as admin/, fn);
+    });
   });
+  // everything else the page calls is open by design, and changes nothing
+  const plain = [...html.matchAll(/\bcall\('(\w+)'/g)].map(m => m[1]);
+  assert.deepEqual([...new Set(plain)].sort(), ['adminSignIn', 'adminSignOut', 'adminVerifyCode', 'getFeedPage', 'logEvents']);
   assert.equal(env.gh.dispatches.length, 0);
   assert.equal(env.topicsTab().rows().length, 1);
+});
+
+test('visitors: a private topic shows them nothing; a public one plays without the owner\'s seen list, and their swipes are not kept', () => {
+  const env = topicsEnv();
+  const visitor = () => env.run('getFeedPage({ seed: "v" })');
+  assert.deepEqual(visitor(), { topic: null, private: true, admin: false, more: false, videos: [] }, 'topics start private');
+  assert.equal(env.run('getFeedPage({ token: "' + 'f'.repeat(64) + '", seed: "v" })').private, true, 'a made-up token is a visitor');
+  const toefl = env.call('getSettingsPage').topics[0];
+  assert.equal(toefl.visibility, 'private');
+  const saved = env.call('saveTopic', { topic: Object.assign({}, toefl, { visibility: 'public' }), original: 'TOEFL' });
+  assert.deepEqual(saved, { saved: 'TOEFL', started: false }, 'visibility alone needs no pipeline run');
+  assert.equal(env.gh.dispatches.length, 0);
+  assert.equal(env.call('getSettingsPage').topics[0].visibility, 'public');
+
+  const owner = env.run('getFeedPage({ token: __admin(), seed: "v" })');
+  assert.equal(owner.admin, true);
+  const [watched, disliked] = owner.videos.map(v => v.id);
+  env.run(`__log(${JSON.stringify([[watched, 'watch'], [disliked, 'dislike']].map(([id, type]) => ({ video_id: id, event_type: type, watch_ms: 9000, position: 0, session_id: 'sess123456', at: new Date().toISOString() })))})`);
+  const page = visitor();
+  assert.deepEqual([page.topic, page.admin, page.private], ['TOEFL', false, undefined]);
+  assert.ok(page.videos.some(v => v.id === watched), 'what the owner watched still shows for a visitor');
+  assert.ok(!page.videos.some(v => v.id === disliked), 'what the owner marked "not for me" stays out');
+  assert.ok(page.videos.every(v => v.liked === false));
+  assert.ok(!env.run('getFeedPage({ token: __admin(), seed: "v" })').videos.some(v => v.id === watched), 'hidden for the owner');
+
+  const before = env.run('sheetsReadTable_(getSpreadsheet_(), "events")').length;
+  const ev = [{ video_id: watched, event_type: 'like', watch_ms: 1, position: 0, session_id: 'visitor1234', at: new Date().toISOString() }];
+  assert.equal(env.run(`logEvents(${JSON.stringify({ events: ev })})`), 0, 'a visitor\'s swipes are not kept yet');
+  assert.equal(env.run(`logEvents(${JSON.stringify(ev)})`), 0, 'the old call shape neither');
+  assert.equal(env.run('sheetsReadTable_(getSpreadsheet_(), "events")').length, before);
+});
+
+test('topics: an older Topics tab gets the visibility column on the right; its rows stay put and count as private', () => {
+  const env = topicsEnv();
+  env.call('saveTopic', { topic: SQL_TOPIC });
+  const tab = env.topicsTab();
+  const width = env.run('TOPICS_HEADER').length;
+  tab.getRange(1, width, 3, 1).clearContent(); // what a Phase 3 tab looks like
+  assert.equal(tab.header().length, width - 1);
+  const page = env.call('getSettingsPage');
+  assert.deepEqual(tab.header(), env.run('TOPICS_HEADER'));
+  assert.deepEqual(page.topics.map(t => [t.TOPIC, t.visibility]), [['TOEFL', 'private'], ['SQL window functions', 'private']]);
+  assert.deepEqual(page.topics[1].SEARCH_TERMS, SQL_TOPIC.SEARCH_TERMS);
+});
+
+test('web app: pipeline jobs and emails refuse a web call, but run for the menu, the editor and their own triggers', () => {
+  const env = topicsEnv({ pipeline: 'apps_script' });
+  env.g.SpreadsheetApp.getUi = () => { throw new Error('Cannot call SpreadsheetApp.getUi() from this context.'); };
+  env.g.Session.getActiveUser = () => ({ getEmail: () => '' }); // an anonymous visitor of the web app
+  const snapshot = () => JSON.stringify([env.bq.calls.length, env.triggers.map(t => t.fn), env.mails.length, env.yt.searches.length]);
+  const before = snapshot();
+  ['runCollect', 'runScore', 'runBuildFeed', 'runLoadEvents', 'continueScore', 'continueBuildFeed',
+    'topicCollect', 'topicScore', 'topicBuild', 'checkPipelineHealth', 'sendExpiryReminder'].forEach(fn => {
+    assert.deepEqual(env.run(`${fn}()`), { refused: true }, fn);
+    assert.deepEqual(env.run(`${fn}({ triggerUid: '1000000123' })`), { refused: true }, fn + ' with a made-up trigger ID');
+  });
+  assert.equal(snapshot(), before, 'nothing ran: no queries, searches, triggers or emails');
+
+  const daily = env.triggers.find(t => t.fn === 'checkPipelineHealth');
+  assert.notDeepEqual(env.run(`checkPipelineHealth({ triggerUid: '${daily.uid}' })`), { refused: true }, 'its own trigger');
+  env.g.Session.getActiveUser = () => ({ getEmail: () => 'me@example.com' }); // the owner, in the script editor
+  assert.notDeepEqual(env.run('runLoadEvents()'), { refused: true });
+});
+
+test('Gemini (Apps Script): a request that times out is retried like an overload', () => {
+  const env = topicsEnv({ suggestion: { topic: 'SQL joins', search_terms: ['SQL joins explained'], guidance: 'Short lessons.', max_video_age_days: 0, language: '' } });
+  const real = env.g.UrlFetchApp.fetch;
+  let hang = 1;
+  env.g.UrlFetchApp.fetch = (url, opts) => {
+    if (url.includes('generativelanguage.googleapis.com') && hang-- > 0) throw new Error('Timeout: ' + url);
+    return real(url, opts);
+  };
+  env.sleeps.length = 0;
+  assert.equal(env.call('suggestTopic', { description: 'SQL joins for interviews' }).TOPIC, 'SQL joins');
+  assert.deepEqual(env.sleeps, [5000]);
+  hang = 99;
+  assert.throws(() => env.call('suggestTopic', { description: 'SQL joins for interviews' }), /Gemini couldn't suggest anything just now \(no answer from Gemini \(Timeout/);
 });
 
 test('topics (sheets storage): Settings-tab edits are kept when you switch away; renaming the showing topic renames it', () => {

@@ -2,8 +2,9 @@
  * Gemini.gs — a small Gemini API client that returns parsed JSON.
  *
  * The key comes from Script Properties and travels in a header, never in a URL. Rate limits
- * (HTTP 429) are retried after the delay Gemini asks for; a used-up daily quota stops the
- * caller cleanly instead of failing the whole run.
+ * (HTTP 429) are retried after the delay Gemini asks for, overloads (5xx) and requests that
+ * time out with backoff; a used-up daily quota stops the caller cleanly instead of failing the
+ * whole run.
  */
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/';
 // Least thinking first. Gemini 3+ models take thinkingLevel ("minimal" on Flash); 2.x models
@@ -37,13 +38,24 @@ function geminiJson_(opts) {
   const t0 = Date.now();
   const deadline = opts.deadline || Date.now() + 60 * 1000;
   for (let attempt = 1; ; attempt++) {
-    const res = UrlFetchApp.fetch(GEMINI_URL + encodeURIComponent(opts.model) + ':generateContent', {
-      method: 'post',
-      contentType: 'application/json',
-      headers: { 'x-goog-api-key': key },
-      payload: JSON.stringify(body),
-      muteHttpExceptions: true,
-    });
+    let res;
+    try {
+      res = UrlFetchApp.fetch(GEMINI_URL + encodeURIComponent(opts.model) + ':generateContent', {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-goog-api-key': key },
+        payload: JSON.stringify(body),
+        muteHttpExceptions: true,
+      });
+    } catch (e) {
+      // Timed out or dropped: no HTTP answer at all. Retried like an overload (HTTP 503).
+      const waitMs = 5000 * Math.pow(2, attempt - 1);
+      if (attempt >= (opts.maxAttempts || 4) || Date.now() + waitMs > deadline) {
+        throw geminiError_('server', 'no answer from Gemini (' + String(e && e.message || e).slice(0, 80) + ')');
+      }
+      Utilities.sleep(waitMs);
+      continue;
+    }
     const code = res.getResponseCode();
     const text = res.getContentText();
     if (code === 200) return Object.assign(parseGeminiJson_(text), { ms: Date.now() - t0 });

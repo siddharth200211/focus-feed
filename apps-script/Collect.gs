@@ -22,7 +22,12 @@ const SEARCH_ORDERS = ['relevance', 'viewCount', 'date'];
 const SEARCH_UNITS = 100;
 
 /** Menu item and daily trigger. */
-function runCollect() {
+function runCollect(e) {
+  if (!trustedCaller_(e)) return refused_('runCollect');
+  return runCollect_();
+}
+
+function runCollect_() {
   if (runsInGithub_('Collect')) return;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return tell_('FocusFeed', 'Another FocusFeed job is running. Try again in a few minutes.');

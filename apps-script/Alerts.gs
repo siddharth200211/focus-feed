@@ -14,7 +14,8 @@ const ALERT_DELAY_HOURS = 4; // after COLLECT_HOUR: room for the run itself and 
 const ALERT_SENT_PROP = 'ALERT_LAST_SENT';
 const STEP_LABELS = { collect: 'Collect', score: 'Score', build_feed: 'Build feed', load_events: 'Events load' };
 
-function checkPipelineHealth() {
+function checkPipelineHealth(e) {
+  if (!trustedCaller_(e)) return refused_('checkPipelineHealth');
   const cfg = readSettings_(getSpreadsheet_());
   const report = pipelineHealth_(cfg, new Date());
   const props = PropertiesService.getScriptProperties();
@@ -40,6 +41,7 @@ function checkPipelineHealth() {
       '',
       `Where to look: ${where}.`,
       `The app keeps showing the last feed that was built, so nothing is lost while you fix it.`,
+      `A one-off failure, like a busy or timed-out API, usually clears on the next run, which picks up whatever was left. If the same problem comes back tomorrow, it needs a fix.`,
       `Topic: ${cfg.TOPIC} · Pipeline: ${cfg.PIPELINE} · Storage: ${cfg.STORAGE}`,
     ].join('\n'));
   props.setProperty(ALERT_SENT_PROP, key);

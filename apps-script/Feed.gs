@@ -16,7 +16,12 @@ const EVENT_TYPES = ['watch', 'skip', 'error', 'like', 'unlike', 'dislike', 'und
 
 /* ---------- step 3: build ---------- */
 
-function runBuildFeed() {
+function runBuildFeed(e) {
+  if (!trustedCaller_(e)) return refused_('runBuildFeed');
+  return runBuildFeed_();
+}
+
+function runBuildFeed_() {
   if (runsInGithub_('The feed build')) return;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return tell_('FocusFeed', 'Another FocusFeed job is running. Try again in a few minutes.');
@@ -33,9 +38,10 @@ function runBuildFeed() {
 }
 
 /** One-off trigger set by a score run that was short on time. */
-function continueBuildFeed() {
+function continueBuildFeed(e) {
+  if (!trustedCaller_(e)) return refused_('continueBuildFeed');
   deleteTriggersFor_('continueBuildFeed');
-  runBuildFeed();
+  return runBuildFeed_();
 }
 
 function buildFeed_(cfg, deadlineMs) {
@@ -151,21 +157,27 @@ function doGet() {
  * Called by the page: the next videos, best first (ties shuffled per session), skipping what
  * this session already loaded, anything disliked, and (unless includeSeen) what was watched or
  * skipped in the last 14 days. With includeSeen, liked videos come first.
- * req = { exclude: [videoId…], seed: string, includeSeen: boolean }
+ * req = { token, exclude: [videoId…], seed: string, includeSeen: boolean }
+ *
+ * Visitors (no admin session) get the feed only while its topic is public, and the owner's
+ * "seen" and "liked" lists don't apply to them. Videos the owner marked "not for me" stay out.
  */
 function getFeedPage(req) {
   req = req || {};
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
+  const admin = isAdmin_(req.token);
+  if (!admin && !topicIsPublic_(ss, cfg.TOPIC)) return { topic: null, private: true, admin: false, more: false, videos: [] };
   const limit = Math.max(10, Math.min(200, cfg.FEED_PAGE_SIZE || 50));
   const seed = String(req.seed || 'seed').replace(/[^A-Za-z0-9]/g, '').slice(0, 24) || 'seed';
   const signals = viewerSignals_(ss);
+  const mine = admin ? signals : { seen: [], liked: [], disliked: signals.disliked };
   const all = feedRows_(cfg, ss);
   const affinity = channelAffinity_(all, signals); // step 5: channels you like rank higher
   const skip = {}, liked = {};
-  cleanIds_(req.exclude).slice(0, 5000).concat(signals.disliked, req.includeSeen ? [] : signals.seen)
+  cleanIds_(req.exclude).slice(0, 5000).concat(mine.disliked, req.includeSeen ? [] : mine.seen)
     .forEach(id => { skip[id] = true; });
-  signals.liked.forEach(id => { liked[id] = true; });
+  mine.liked.forEach(id => { liked[id] = true; });
   const rank = v => Number(v.score) + (affinity[v.channel_title] || 0);
   const page = all
     .filter(v => !skip[v.video_id])
@@ -174,6 +186,7 @@ function getFeedPage(req) {
     .slice(0, limit);
   return {
     topic: cfg.TOPIC,
+    admin,
     more: page.length === limit,
     videos: page.map(v => ({
       id: v.video_id, title: v.title || '', channel: v.channel_title || '',
@@ -195,9 +208,14 @@ LIMIT 5000`, { topic: cfg.TOPIC });
   return sheetsReadTable_(ss || getSpreadsheet_(), 'feed').filter(v => v.topic === cfg.TOPIC);
 }
 
-/** Called by the page with a batch of { video_id, event_type, watch_ms, position, session_id, at }. */
-function logEvents(events) {
-  if (!Array.isArray(events) || !events.length) return 0;
+/**
+ * Called by the page: req = { token, events: [{ video_id, event_type, watch_ms, position, session_id, at }] }.
+ * Only an admin session's swipes are kept for now: they shape the owner's feed and Gemini's taste
+ * examples, so a visitor's swipes must not land in the same table until each viewer has an ID.
+ */
+function logEvents(req) {
+  const events = req && Array.isArray(req.events) ? req.events : null;
+  if (!events || !events.length || !isAdmin_(req.token)) return 0;
   const ss = getSpreadsheet_();
   const cfg = readSettings_(ss);
   const now = Date.now();
