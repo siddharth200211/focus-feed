@@ -1,7 +1,7 @@
 # Phase 3 plan: change topics from the app
 
 **Status:** done (December 2026). Decisions made on 18 November 2026. How to use it is in the
-[README](../README.md#switch-topics-from-the-app-phase-3); this page keeps the design and what changed while building it.
+[README](../README.md#for-the-owner); this page keeps the design and what changed while building it.
 
 Today, changing the feed's topic means editing several rows of the Settings tab by hand and
 waiting for the next daily run. Phase 3 adds a settings screen to the swipe app: you pick or
