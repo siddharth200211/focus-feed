@@ -143,6 +143,35 @@ def test_feed_matches_apps_script(tmp_path, over):
     assert len({r["video_id"] for r in py}) == len(py)
 
 
+def test_events_from_before_viewer_ids_are_filled_in_on_the_next_run(tmp_path):
+    """22 Dec 2026: fct_events got viewer_id and is_owner as new columns, which an incremental run
+    adds as NULL on the rows it already had. The next run must fill them in (or rebuild when the
+    table lacks them), or the owner's old events drop out of viewing_daily."""
+    cfg = settings()
+    raw, scored = fixture_rows(seed=3)
+    events = [{"event_id": f"e{i}", "event_at": NOW - timedelta(days=10, hours=i), "video_id": "vid00000001",
+               "event_type": "watch", "topic": "TOEFL", "loaded_at": NOW} for i in range(4)]
+    db = tmp_path / "ev.duckdb"
+    make_db(db, raw, scored, events)
+    sel = ["build", "--exclude-resource-type", "unit_test"]
+    dbt(db, *sel, vars_=build.dbt_vars(cfg, NOW))
+    con = duckdb.connect(str(db))
+    con.execute("update main.fct_events set viewer_id = null, is_owner = null where event_id in ('e0', 'e1')")  # as on 22 Dec
+    add_rows(con, "events", [dict(events[0], event_id="new", event_at=NOW)])
+    con.close()
+    dbt(db, *sel, vars_=build.dbt_vars(cfg, NOW))
+    rows = query(db, "select event_id, viewer_id, is_owner from main.fct_events order by event_id")
+    assert rows == [{"event_id": i, "viewer_id": "owner", "is_owner": True} for i in ["e0", "e1", "e2", "e3", "new"]]
+    assert query(db, "select sum(videos_shown) as n from main.viewing_daily") == [{"n": 5}]
+
+    con = duckdb.connect(str(db))
+    con.execute("alter table main.fct_events drop column is_owner")
+    con.execute("alter table main.fct_events drop column viewer_id")  # a table from before Phase 4
+    con.close()
+    dbt(db, *sel, vars_=build.dbt_vars(cfg, NOW))
+    assert query(db, "select count(*) as n from main.fct_events where viewer_id = 'owner' and is_owner") == [{"n": 5}]
+
+
 def test_feed_for_several_topics_matches_apps_script_topic_by_topic(tmp_path):
     """Each topic in the feed equals what Feed.gs builds for that topic alone, under its own rules."""
     toefl = settings(TOPIC="TOEFL", MIN_SCORE=8, LANGUAGE_FILTER="en")
